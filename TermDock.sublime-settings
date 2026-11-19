@@ -1,0 +1,72 @@
+{
+	// Shells offered in the "new terminal" list, in order. A profile is skipped
+	// when its command is not installed or "platforms" excludes this OS.
+	//   name       tab label
+	//   cmd        command and arguments
+	//   env        extra environment variables
+	//   cwd        start directory (default: project folder, else the file's folder)
+	//   theme      a name from "themes" below, or "auto" (default: "theme" setting)
+	//   platforms  any of "windows", "osx", "linux"
+	// Sublime variables such as ${folder} and ${file_path} work in cwd and env.
+	"profiles": [
+		{ "name": "bash", "cmd": ["bash", "-l"], "platforms": ["linux", "osx"] },
+		{ "name": "zsh", "cmd": ["zsh", "-l"], "platforms": ["linux", "osx"] },
+		{ "name": "fish", "cmd": ["fish", "-l"], "platforms": ["linux", "osx"] },
+		{ "name": "PowerShell", "cmd": ["pwsh", "-NoLogo"] },
+		{ "name": "Windows PowerShell", "cmd": ["powershell.exe", "-NoLogo"], "platforms": ["windows"] },
+		{ "name": "Command Prompt", "cmd": ["cmd.exe"], "platforms": ["windows"] },
+		{ "name": "Git Bash", "cmd": ["C:\\Program Files\\Git\\bin\\bash.exe", "-l", "-i"], "platforms": ["windows"] },
+		{ "name": "WSL", "cmd": ["wsl.exe"], "platforms": ["windows"] }
+	],
+
+	// Profile opened by the toggle key and the "+" button. A name, or one name
+	// per platform. null picks the first usable profile.
+	"default_profile": { "linux": "bash", "osx": "zsh", "windows": "PowerShell" },
+
+	// "auto" follows the editor: background, text, caret, selection and the
+	// ANSI colours are taken from the active Sublime colour scheme and update
+	// when you switch scheme. Or name one of the fixed "themes" below.
+	"theme": "auto",
+
+	// Fixed themes. "ansi" is the 16-colour palette (8 normal, then 8 bright);
+	// anything left out gets a sensible default.
+	"themes": {
+		"Dracula": {
+			"background": "#282a36", "foreground": "#f8f8f2", "caret": "#f8f8f2", "selection": "#44475a",
+			"ansi": ["#21222c", "#ff5555", "#50fa7b", "#f1fa8c", "#bd93f9", "#ff79c6", "#8be9fd", "#f8f8f2",
+			         "#6272a4", "#ff6e6e", "#69ff94", "#ffffa5", "#d6acff", "#ff92df", "#a4ffff", "#ffffff"]
+		},
+		"Solarized Dark": {
+			"background": "#002b36", "foreground": "#839496", "caret": "#93a1a1", "selection": "#073642",
+			"ansi": ["#073642", "#dc322f", "#859900", "#b58900", "#268bd2", "#d33682", "#2aa198", "#eee8d5",
+			         "#586e75", "#cb4b16", "#586e75", "#657b83", "#839496", "#6c71c4", "#93a1a1", "#fdf6e3"]
+		},
+		"One Light": {
+			"background": "#fafafa", "foreground": "#383a42", "caret": "#526fff", "selection": "#e5e5e6",
+			"ansi": ["#383a42", "#e45649", "#50a14f", "#c18401", "#4078f2", "#a626a4", "#0184bc", "#a0a1a7",
+			         "#696c77", "#e45649", "#50a14f", "#c18401", "#4078f2", "#a626a4", "#0184bc", "#383a42"]
+		}
+	},
+
+	// Font for the terminal. Empty / 0 uses the editor's font.
+	"font_face": "",
+	"font_size": 0,
+
+	// Caret look: "block_caret" true for a block, and any Sublime "caret_style"
+	// ("smooth", "phase", "blink", "solid").
+	"block_caret": true,
+	"caret_style": "blink",
+
+	// Show bold text in the bright variant of its colour.
+	"bold_as_bright": true,
+
+	// Tab labels: "profile" (profile name) or "title" (title set by the shell).
+	"tab_title": "profile",
+
+	// Lines of scrollback kept per terminal.
+	"scrollback_lines": 10000,
+
+	// Path to the termdockd binary. Empty looks in the package's bin/ folder,
+	// then on PATH.
+	"sidecar_path": ""
+}

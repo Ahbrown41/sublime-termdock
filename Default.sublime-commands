@@ -1,0 +1,19 @@
+[
+	{ "caption": "TermDock: Toggle Terminal", "command": "termdock_toggle" },
+	{ "caption": "TermDock: New Terminal", "command": "termdock_new", "args": { "profile": "default" } },
+	{ "caption": "TermDock: New Terminal (Choose Shell)", "command": "termdock_new" },
+	{ "caption": "TermDock: Close Terminal", "command": "termdock_close" },
+	{ "caption": "TermDock: Next Terminal", "command": "termdock_cycle", "args": { "step": 1 } },
+	{ "caption": "TermDock: Previous Terminal", "command": "termdock_cycle", "args": { "step": -1 } },
+	{ "caption": "TermDock: Rename Terminal", "command": "termdock_rename" },
+	{ "caption": "TermDock: Open Scrollback in Buffer", "command": "termdock_open_scrollback" },
+	{ "caption": "TermDock: Send Selection to Terminal", "command": "termdock_send_selection" },
+	{
+		"caption": "Preferences: TermDock Settings",
+		"command": "edit_settings",
+		"args": {
+			"base_file": "${packages}/TermDock/TermDock.sublime-settings",
+			"default": "{\n\t$0\n}\n"
+		}
+	}
+]

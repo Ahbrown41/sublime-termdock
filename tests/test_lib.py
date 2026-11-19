@@ -1,0 +1,137 @@
+"""Tests for the Sublime-independent parts of the plugin.
+
+The client test runs the real sidecar if it has been built (make build).
+"""
+
+import os
+import queue
+import sys
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+from termdock_lib import styles  # noqa: E402
+from termdock_lib.client import Screen, Sidecar  # noqa: E402
+
+
+class StylesTest(unittest.TestCase):
+    def setUp(self):
+        self.palette = styles.palette_from_theme({"background": "#000000", "foreground": "#ffffff"})
+
+    def test_parse_color(self):
+        self.assertEqual(styles.parse_color("#0a0B0c"), (10, 11, 12))
+        self.assertEqual(styles.parse_color("#0a0b0cff"), (10, 11, 12))
+        self.assertEqual(styles.parse_color("#abc"), (170, 187, 204))
+        self.assertEqual(styles.parse_color("rgb(1, 2, 3)"), (1, 2, 3))
+        self.assertEqual(styles.parse_color("rgba(1, 2, 3, 0.5)"), (1, 2, 3))
+        self.assertIsNone(styles.parse_color("nope"))
+
+    def test_plain_runs_need_no_region(self):
+        self.assertIsNone(styles.resolve("", "", 0, self.palette))
+        # explicit colours equal to the defaults are plain too
+        self.assertIsNone(styles.resolve("#ffffff", "#000000", 0, self.palette))
+
+    def test_ansi_bold_reverse_faint(self):
+        red = self.palette.ansi[1]
+        st = styles.resolve("1", "", 0, self.palette)
+        self.assertEqual((st.fg, st.bg), (red, (0, 0, 0)))
+        st = styles.resolve("1", "", styles.ATTR_BOLD, self.palette)
+        self.assertEqual(st.fg, self.palette.ansi[9])
+        self.assertTrue(st.bold)
+        st = styles.resolve("1", "", styles.ATTR_BOLD, self.palette, bold_as_bright=False)
+        self.assertEqual(st.fg, red)
+        st = styles.resolve("", "", styles.ATTR_REVERSE, self.palette)
+        self.assertEqual((st.fg, st.bg), ((0, 0, 0), (255, 255, 255)))
+        st = styles.resolve("", "", styles.ATTR_FAINT, self.palette)
+        self.assertTrue(0 < st.fg[0] < 255)
+        st = styles.resolve("", "", styles.ATTR_UNDERLINE, self.palette)
+        self.assertTrue(st.underline)
+
+    def test_scheme_never_matches_global_background(self):
+        st = styles.resolve("1", "", 0, self.palette)
+        inv = styles.resolve("", "#102030", 0, self.palette)
+        doc = styles.scheme("t", self.palette, [st, inv])
+        self.assertEqual(doc["globals"]["background"], "#000000")
+        rules = {r["scope"]: r for r in doc["rules"]}
+        self.assertEqual(rules[st.scope()]["background"], "#000001")
+        self.assertEqual(rules[inv.scope()]["background"], "#102030")
+        self.assertNotEqual(st.scope(), inv.scope())
+
+    def test_auto_palette_follows_scheme(self):
+        style = {
+            "background": "#272822", "foreground": "#f8f8f2", "caret": "#f8f8f0",
+            "selection": "#49483e", "redish": "#f92672", "greenish": "#a6e22e",
+            "yellowish": "#e6db74", "bluish": "#66d9ef", "purplish": "#ae81ff",
+        }
+        p = styles.palette_from_style(style)
+        self.assertEqual(p.background, (0x27, 0x28, 0x22))
+        self.assertEqual(p.caret, (0xf8, 0xf8, 0xf0))
+        self.assertEqual(p.ansi[1], (0xf9, 0x26, 0x72))
+        self.assertEqual(p.ansi[2], (0xa6, 0xe2, 0x2e))
+        self.assertEqual(p.ansi[15], p.foreground)
+        # no cyanish in this scheme: falls back to a default, never crashes
+        self.assertEqual(len(p.ansi), 16)
+        # a light scheme gets dark "black" text
+        light = styles.palette_from_style({"background": "#ffffff", "foreground": "#222222"})
+        self.assertLess(styles.luminance(light.ansi[0]), 0.3)
+        # and an empty style still yields a usable palette
+        self.assertEqual(len(styles.palette_from_style({}).ansi), 16)
+
+
+class ScreenTest(unittest.TestCase):
+    def test_apply(self):
+        s = Screen()
+        changed = s.apply({"n": 3, "rows": [{"y": 0, "t": "a"}, {"y": 2, "t": "c", "r": [[0, 1, "1", "", 0]]}],
+                           "cur": {"x": 1, "y": 0, "vis": True}, "sb": 5, "off": 0})
+        self.assertIsNone(changed)  # first frame sizes the grid: full redraw
+        self.assertEqual([t for t, _ in s.rows], ["a", "", "c"])
+        self.assertEqual(s.cursor, (1, 0))
+        changed = s.apply({"n": 3, "rows": [{"y": 1, "t": "b"}], "cur": {"vis": False}})
+        self.assertEqual(changed, [1])
+        self.assertIsNone(s.cursor)
+        self.assertIsNone(s.apply({"n": 2, "rows": []}))
+        self.assertEqual(len(s.rows), 2)
+
+
+def _sidecar_binary():
+    exe = ".exe" if os.name == "nt" else ""
+    path = os.path.join(ROOT, "bin", "termdockd" + exe)
+    return path if os.path.isfile(path) else None
+
+
+@unittest.skipUnless(_sidecar_binary() and os.name != "nt", "sidecar not built (make build)")
+class SidecarTest(unittest.TestCase):
+    def test_round_trip(self):
+        events = queue.Queue()
+        proc = Sidecar(_sidecar_binary(), events.put, lambda: events.put({"ev": "gone"}))
+        proc.start()
+        screen = Screen()
+
+        def wait(pred):
+            while True:
+                ev = events.get(timeout=10)
+                if ev.get("ev") == "frame":
+                    screen.apply(ev)
+                if pred(ev):
+                    return ev
+
+        try:
+            wait(lambda ev: ev.get("ev") == "hello")
+            self.assertTrue(proc.send(op="spawn", id="a", cmd=["sh"], cols=40, rows=6, env={"PS1": "$ "}))
+            # wait for the prompt: text typed earlier is echoed ahead of it
+            wait(lambda ev: any(t.startswith("$") for t, _ in screen.rows))
+            proc.send(op="text", id="a", text="printf '\\033[32mgreen\\033[0m ünï\\n'\r")
+            wait(lambda ev: any(t.startswith("green ünï") for t, _ in screen.rows))
+            row = [r for r in screen.rows if r[0].startswith("green")][0]
+            self.assertEqual(row[1], [[0, 5, "2", "", 0]])
+            proc.send(op="kill", id="a")
+            wait(lambda ev: ev.get("ev") == "exit")
+        finally:
+            proc.stop()
+        wait(lambda ev: ev.get("ev") == "gone")
+        self.assertFalse(proc.send(op="text", id="a", text="x"))
+
+
+if __name__ == "__main__":
+    unittest.main()

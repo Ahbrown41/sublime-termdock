@@ -1,0 +1,308 @@
+"""Smoke test: drive termdock.py against a minimal fake of the Sublime API and
+the real sidecar. This catches plumbing errors (wrong arguments, bad offsets);
+it cannot prove how Sublime itself draws things.
+"""
+
+import importlib
+import os
+import queue
+import sys
+import tempfile
+import time
+import types
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BINARY = os.path.join(ROOT, "bin", "termdockd")
+
+_timeouts = queue.Queue()
+_tmp = tempfile.mkdtemp()
+
+
+class Region(object):
+    def __init__(self, a, b=None):
+        self.a, self.b = a, a if b is None else b
+
+    def empty(self):
+        return self.a == self.b
+
+    def begin(self):
+        return min(self.a, self.b)
+
+    def end(self):
+        return max(self.a, self.b)
+
+
+class Settings(dict):
+    def set(self, key, value):
+        self[key] = value
+
+    def erase(self, key):
+        self.pop(key, None)
+
+    def add_on_change(self, key, fn):
+        pass
+
+    def clear_on_change(self, key):
+        pass
+
+
+class Selection(list):
+    def add(self, region):
+        self.append(region)
+
+
+class View(object):
+    _next = 1
+
+    def __init__(self, window):
+        self._id, View._next = View._next, View._next + 1
+        self._window = window
+        self._settings = Settings()
+        self.text = ""
+        self.regions = {}
+        self.read_only = False
+        self._sel = Selection()
+        self.commands = None
+
+    def id(self):
+        return self._id
+
+    def window(self):
+        return self._window
+
+    def settings(self):
+        return self._settings
+
+    def set_read_only(self, flag):
+        self.read_only = flag
+
+    def sel(self):
+        return self._sel
+
+    def size(self):
+        return len(self.text)
+
+    def rowcol(self, point):
+        before = self.text[:point]
+        return (before.count("\n"), point - (before.rfind("\n") + 1))
+
+    def text_point(self, row, col):
+        point = 0
+        for _ in range(row):
+            nxt = self.text.find("\n", point)
+            if nxt < 0:
+                return len(self.text)
+            point = nxt + 1
+        return point + col
+
+    def line(self, point):
+        start = self.text.rfind("\n", 0, point) + 1
+        end = self.text.find("\n", point)
+        return Region(start, len(self.text) if end < 0 else end)
+
+    def substr(self, region):
+        return self.text[region.begin():region.end()]
+
+    def insert(self, edit, point, text):
+        assert not self.read_only
+        self.text = self.text[:point] + text + self.text[point:]
+
+    def erase(self, edit, region):
+        assert not self.read_only
+        self.text = self.text[:region.begin()] + self.text[region.end():]
+
+    def replace(self, edit, region, text):
+        assert not self.read_only
+        self.text = self.text[:region.begin()] + text + self.text[region.end():]
+
+    def add_regions(self, key, regions, scope="", icon="", flags=0):
+        self.regions[key] = (list(regions), scope, flags)
+
+    def erase_regions(self, key):
+        self.regions.pop(key, None)
+
+    def viewport_extent(self):
+        return (410.0, 180.0)   # 40 columns (after margin), 7 grid rows
+
+    def em_width(self):
+        return 10.0
+
+    def line_height(self):
+        return 20.0
+
+    def style(self):
+        return {"background": "#101010", "foreground": "#e0e0e0", "redish": "#ff0000", "greenish": "#00ff00"}
+
+    def run_command(self, name, args=None):
+        cls = "".join(p.title() for p in name.split("_")) + "Command"
+        getattr(self.commands, cls)(self).run(object(), **(args or {}))
+
+
+class Window(object):
+    def __init__(self):
+        self.panel = None
+        self._active_panel = None
+        self.commands = None
+        self.focused = None
+
+    def id(self):
+        return 1
+
+    def find_output_panel(self, name):
+        return self.panel
+
+    def create_output_panel(self, name):
+        self.panel = View(self)
+        self.panel.commands = self.commands
+        return self.panel
+
+    def active_panel(self):
+        return self._active_panel
+
+    def active_view(self):
+        return None
+
+    def views(self):
+        return []
+
+    def focus_view(self, view):
+        self.focused = view
+
+    def extract_variables(self):
+        return {"folder": _tmp}
+
+    def run_command(self, name, args=None):
+        if name == "show_panel":
+            self._active_panel = args["panel"]
+        elif name == "hide_panel":
+            self._active_panel = None
+        else:
+            cls = "".join(p.title() for p in name.split("_")) + "Command"
+            getattr(self.commands, cls)(self).run(**(args or {}))
+
+
+class _Command(object):
+    def __init__(self, target):
+        self.view = self.window = target
+
+
+def _install_fake_sublime():
+    sublime = types.ModuleType("sublime")
+    sublime.Region = Region
+    sublime.LAYOUT_INLINE = 0
+    sublime.DRAW_NO_OUTLINE, sublime.DRAW_NO_FILL, sublime.DRAW_SOLID_UNDERLINE = 256, 32, 512
+    sublime.platform = lambda: "linux"
+    sublime.arch = lambda: "x64"
+    sublime.packages_path = lambda: _tmp
+    sublime.set_timeout = lambda fn, delay=0: _timeouts.put(fn)
+    sublime.status_message = lambda msg: None
+    sublime.error_message = lambda msg: (_ for _ in ()).throw(AssertionError(msg))
+    sublime.expand_variables = lambda value, variables: value
+    sublime.get_clipboard = lambda: "pasted"
+    conf = Settings({
+        "profiles": [{"name": "sh", "cmd": ["sh"], "env": {"PS1": "$ "}}],
+        "sidecar_path": BINARY,
+        "theme": "auto",
+    })
+    sublime.load_settings = lambda name: conf
+
+    class Phantom(object):
+        def __init__(self, region, content, layout, on_navigate=None):
+            self.content, self.on_navigate = content, on_navigate
+
+    class PhantomSet(object):
+        def __init__(self, view, key=""):
+            self.phantoms = []
+
+        def update(self, phantoms):
+            self.phantoms = list(phantoms)
+
+    sublime.Phantom, sublime.PhantomSet = Phantom, PhantomSet
+    plugin = types.ModuleType("sublime_plugin")
+    plugin.TextCommand = plugin.WindowCommand = _Command
+    plugin.EventListener = object
+    sys.modules["sublime"], sys.modules["sublime_plugin"] = sublime, plugin
+
+
+@unittest.skipUnless(os.path.isfile(BINARY) and os.name != "nt", "sidecar not built (make build)")
+class PluginSmokeTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        _install_fake_sublime()
+        sys.path.insert(0, os.path.dirname(ROOT))
+        cls.td = importlib.import_module(os.path.basename(ROOT) + ".termdock")
+        cls.td.plugin_loaded()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.td.plugin_unloaded()
+
+    def pump(self, until, what):
+        deadline = time.time() + 10
+        while not until():
+            if time.time() > deadline:
+                self.fail("timeout waiting for %s; panel:\n%s" % (what, self.window.panel.text))
+            try:
+                _timeouts.get(timeout=0.05)()
+            except queue.Empty:
+                pass
+
+    def test_dock(self):
+        td = self.td
+        window = self.window = Window()
+        window.commands = td
+        window.run_command("termdock_toggle")
+        dock = td.dock_for(window)
+        view = window.panel
+        self.assertEqual(dock.size, (40, 7))
+        self.assertTrue(view.read_only)
+        self.assertIn("Packages/User/TermDock/auto.hidden-color-scheme", view.settings()["color_scheme"])
+
+        self.pump(lambda: "$" in view.text, "prompt")
+        # line 0 is reserved for the tab strip; the grid follows
+        self.assertEqual(view.text.split("\n")[0], "")
+        self.assertEqual(view.text.count("\n"), 7)
+        tabs = dock.phantoms.phantoms[0].content
+        self.assertIn(">sh</a>", tabs)
+
+        for ch in "printf '\\033[31;4mred\\033[0m ok\\n'":
+            view.run_command("termdock_text", {"character": ch})
+        view.run_command("termdock_key", {"key": "enter"})
+        self.pump(lambda: "\nred ok" in view.text, "output")
+
+        # the red underlined run becomes a fill region and an underline region
+        red = [k for k in view.regions if k.startswith("td:") and "fff0000" in k]
+        self.assertEqual(len(red), 1, view.regions.keys())
+        regions, scope, _ = view.regions[red[0]]
+        self.assertEqual(view.substr(regions[0]), "red")
+        self.assertIn("tdu:" + scope, view.regions)
+        with open(dock.theme.file) as handle:
+            self.assertIn(scope, handle.read())
+
+        # caret sits on the terminal cursor (after the prompt on the last used row)
+        self.pump(lambda: len(view.sel()) == 1 and view.substr(view.line(view.sel()[0].a)).startswith("$"), "cursor")
+
+        # second tab, then switch back by clicking the first
+        first = dock.active
+        window.run_command("termdock_new", {"profile": "sh"})
+        self.assertEqual(len(dock.sessions), 2)
+        self.pump(lambda: "$" in view.text and "red ok" not in view.text, "second tab")
+        dock.on_tab_click("switch:" + first.id)
+        self.assertIn("\nred ok", view.text)
+        self.assertTrue(any(k.startswith("td:") for k in view.regions))
+
+        view.run_command("termdock_paste")
+        self.pump(lambda: "pasted" in view.text, "paste")
+
+        # closing both tabs hides the panel
+        window.run_command("termdock_close")
+        self.pump(lambda: len(dock.sessions) == 1, "first close")
+        window.run_command("termdock_close")
+        self.pump(lambda: not dock.sessions, "second close")
+        self.assertIsNone(window.active_panel())
+        self.assertEqual(view.regions, {})
+
+
+if __name__ == "__main__":
+    unittest.main()
