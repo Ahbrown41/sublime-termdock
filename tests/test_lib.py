@@ -79,6 +79,20 @@ class StylesTest(unittest.TestCase):
         self.assertEqual(len(styles.palette_from_style({}).ansi), 16)
 
 
+    def test_overrides(self):
+        p = styles.palette_from_style({"background": "#000000", "foreground": "#ffffff"})
+        blue = p.ansi[4]
+        styles.apply_overrides(p, {"background": "#101014", "caret": "nope",
+                                   "ansi": {"1": "#ff0000", "99": "#ffffff", "x": "#fff"}})
+        self.assertEqual(p.background, (0x10, 0x10, 0x14))
+        self.assertEqual(p.caret, (255, 255, 255))  # bad colour ignored
+        self.assertEqual(p.ansi[1], (255, 0, 0))
+        self.assertEqual(p.ansi[4], blue)
+        styles.apply_overrides(p, {"ansi": [None, None, "#00ff00"]})
+        self.assertEqual((p.ansi[1], p.ansi[2]), ((255, 0, 0), (0, 255, 0)))
+        styles.apply_overrides(p, None)
+
+
 class ScreenTest(unittest.TestCase):
     def test_apply(self):
         s = Screen()

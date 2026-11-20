@@ -1,0 +1,61 @@
+[
+	{
+		"id": "preferences",
+		"children": [
+			{
+				"id": "package-settings",
+				"caption": "Package Settings",
+				"children": [
+					{
+						"caption": "TermDock",
+						"children": [
+							{
+								"caption": "Settings",
+								"command": "edit_settings",
+								"args": {
+									"base_file": "${packages}/TermDock/TermDock.sublime-settings",
+									"default": "// TermDock settings - anything here overrides the defaults on the left.\n{\n\t$0\n}\n"
+								}
+							},
+							{
+								"caption": "Key Bindings",
+								"command": "edit_settings",
+								"args": {
+									"base_file": "${packages}/TermDock/Default ($platform).sublime-keymap",
+									"default": "[\n\t$0\n]\n"
+								}
+							},
+							{ "caption": "-" },
+							{ "caption": "Select Theme…", "command": "termdock_select_theme" },
+							{ "caption": "Select Default Shell…", "command": "termdock_select_default_shell" },
+							{ "caption": "-" },
+							{
+								"caption": "README",
+								"command": "open_file",
+								"args": { "file": "${packages}/TermDock/README.md" }
+							}
+						]
+					}
+				]
+			}
+		]
+	},
+	{
+		"id": "tools",
+		"children": [
+			{
+				"caption": "TermDock",
+				"children": [
+					{ "caption": "Toggle Terminal", "command": "termdock_toggle" },
+					{ "caption": "New Terminal", "command": "termdock_new", "args": { "profile": "default" } },
+					{ "caption": "New Terminal (Choose Shell)…", "command": "termdock_new" },
+					{ "caption": "Rename Terminal…", "command": "termdock_rename" },
+					{ "caption": "Close Terminal", "command": "termdock_close" },
+					{ "caption": "-" },
+					{ "caption": "Send Selection to Terminal", "command": "termdock_send_selection" },
+					{ "caption": "Open Scrollback in Buffer", "command": "termdock_open_scrollback" }
+				]
+			}
+		]
+	}
+]

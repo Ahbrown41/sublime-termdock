@@ -41,6 +41,18 @@ def settings():
     return sublime.load_settings(SETTINGS_FILE)
 
 
+def option(key, default=None, window=None):
+    """A TermDock setting, letting the window's project override it:
+    {"settings": {"termdock": {"default_profile": "zsh"}}} in .sublime-project."""
+    if window is not None:
+        data = window.project_data() or {}
+        project = (data.get("settings") or {}).get("termdock") or {}
+        if key in project:
+            return project[key]
+    value = settings().get(key)
+    return default if value is None else value
+
+
 # --------------------------------------------------------------------------
 # sidecar
 # --------------------------------------------------------------------------
@@ -115,12 +127,22 @@ def _dispatch(event):
     elif kind == "cwd":
         session.cwd = event.get("cwd") or ""
     elif kind == "bell":
-        sublime.status_message("TermDock: bell (%s)" % session.label())
+        if option("bell", "status") == "status":
+            sublime.status_message("TermDock: bell (%s)" % session.label())
     elif kind == "exit":
         code = event.get("code", 0)
         if code:
             sublime.status_message("TermDock: %s exited with code %s" % (session.label(), code))
-        dock.remove(session)
+        keep = option("close_on_exit", "always")
+        if not session.closing and (keep == "never" or (keep == "success" and code)):
+            # keep the tab so the last output can still be read
+            _sessions.pop(session.id, None)
+            session.exited = True
+            dock.draw_tabs()
+            if dock.active is session:
+                dock.place_cursor()
+        else:
+            dock.remove(session)
     elif kind == "dump":
         dock.show_dump(session, event.get("text", ""))
 
@@ -197,6 +219,7 @@ def theme_for(name, window, panel):
         palette = styles.palette_from_style(_editor_style(window, panel))
     else:
         palette = styles.palette_from_theme(configured[name])
+    styles.apply_overrides(palette, option("theme_overrides", {}, window))
     theme.set_palette(palette)
     return theme
 
@@ -223,8 +246,8 @@ def available_profiles():
     return result
 
 
-def default_profile(profiles):
-    wanted = settings().get("default_profile")
+def default_profile(profiles, window=None):
+    wanted = option("default_profile", None, window)
     if isinstance(wanted, dict):
         wanted = wanted.get(sublime.platform())
     for profile in profiles:
@@ -235,7 +258,12 @@ def default_profile(profiles):
 
 def _start_dir(window):
     variables = window.extract_variables()
-    for key in ("folder", "file_path"):
+    order = {
+        "project": ("folder", "file_path"),
+        "file": ("file_path", "folder"),
+        "home": (),
+    }.get(option("start_directory", "project", window), ("folder", "file_path"))
+    for key in order:
         path = variables.get(key)
         if path and os.path.isdir(path):
             return path
@@ -255,18 +283,22 @@ class Session(object):
         self.title = ""        # title set by the program (OSC 0/2)
         self.cwd = ""
         self.unseen = False
+        self.exited = False    # program ended but the tab was kept
+        self.closing = False   # the user asked to close it
         self.screen = Screen()
 
     def label(self):
         if self.name:
-            return self.name
-        if settings().get("tab_title", "profile") == "title" and self.title:
-            return self.title
-        return self.profile["name"]
+            text = self.name
+        elif option("tab_title", "profile") == "title" and self.title:
+            text = self.title
+        else:
+            text = self.profile["name"]
+        return text + " (exited)" if self.exited else text
 
     def send(self, op, **args):
         proc = _sidecar
-        return proc is not None and proc.send(op=op, id=self.id, **args)
+        return not self.exited and proc is not None and proc.send(op=op, id=self.id, **args)
 
 
 class Dock(object):
@@ -315,14 +347,21 @@ class Dock(object):
             "is_widget": False,
         }.items():
             prefs.set(key, value)
-        conf = settings()
+        view.set_read_only(True)
+        self.apply_view_settings(view)
+        return view
+
+    def apply_view_settings(self, view=None):
+        """Copy the look-and-feel options onto the panel (also on change)."""
+        prefs = (view or self.view).settings()
         for key in ("font_face", "font_size", "line_padding_top", "line_padding_bottom", "caret_style"):
-            value = conf.get(key)
+            value = option(key)
             if value not in (None, "", 0):
                 prefs.set(key, value)
-        prefs.set("block_caret", bool(conf.get("block_caret", True)))
-        view.set_read_only(True)
-        return view
+            else:
+                prefs.erase(key)  # fall back to the editor's own setting
+        prefs.set("block_caret", bool(option("block_caret", True)))
+        prefs.set("margin", int(option("padding", 4)))
 
     def visible(self):
         return self.window.active_panel() == PANEL_ID
@@ -385,7 +424,9 @@ class Dock(object):
         variables = self.window.extract_variables()
         cwd = profile.get("cwd")
         cwd = sublime.expand_variables(cwd, variables) if cwd else _start_dir(self.window)
-        env = {k: sublime.expand_variables(str(v), variables) for k, v in (profile.get("env") or {}).items()}
+        env = dict(option("env", {}, self.window) or {})
+        env.update(profile.get("env") or {})
+        env = {k: sublime.expand_variables(str(v), variables) for k, v in env.items()}
         _sessions[session.id] = session
         self.sessions.append(session)
         proc.send(
@@ -393,7 +434,7 @@ class Dock(object):
             cmd=[os.path.expanduser(profile["cmd"][0])] + list(profile["cmd"][1:]),
             env=env, cwd=os.path.expanduser(cwd),
             cols=self.size[0], rows=self.size[1],
-            scrollback=int(settings().get("scrollback_lines", 10000)),
+            scrollback=int(option("scrollback_lines", 10000)),
         )
         self.activate(session)
         return session
@@ -420,19 +461,24 @@ class Dock(object):
             self.active = None
             self.draw_tabs()
             self.paint(None)
-            if self.visible():
+            if self.visible() and option("hide_on_last_close", True):
                 self.hide()
         elif self.active is session:
             self.activate(self.sessions[min(index, len(self.sessions) - 1)])
         else:
             self.draw_tabs()
 
-    def close(self, session):
+    def close(self, session, confirm=True):
+        if confirm and not session.exited and option("confirm_close", False):
+            if not sublime.ok_cancel_dialog("Close terminal \"%s\"?" % session.label(), "Close"):
+                return
+        session.closing = True  # a killed shell exits non-zero; close the tab anyway
         if not session.send("kill"):
             self.remove(session)
 
     def close_all(self):
         for session in list(self.sessions):
+            session.closing = True
             session.send("kill")
             self.remove(session)
 
@@ -441,9 +487,9 @@ class Dock(object):
     def apply_theme(self):
         name = "auto"
         if self.active is not None:
-            name = self.active.profile.get("theme") or settings().get("theme") or "auto"
+            name = self.active.profile.get("theme") or option("theme", "auto", self.window)
         else:
-            name = settings().get("theme") or "auto"
+            name = option("theme", "auto", self.window)
         self.theme = theme_for(name, self.window, self.view)
         self._use_scheme(self.theme, 60)
 
@@ -467,6 +513,7 @@ class Dock(object):
 
     def refresh_theme(self):
         """Re-derive colours, e.g. after the editor's colour scheme changed."""
+        self.apply_view_settings()
         self.apply_theme()
         self.draw_tabs()
         self.paint(None)
@@ -477,12 +524,12 @@ class Dock(object):
         parts = []
         for session in self.sessions:
             classes = "tab active" if session is self.active else "tab"
-            label = html.escape(session.label()[:32])
+            label = html.escape(session.label()[:max(4, int(option("tab_max_length", 32)))])
             dot = '<span class="dot">●</span> ' if session.unseen else ""
+            close = '<a class="x" href="close:%s">×</a>' % session.id if option("tab_close_button", True) else ""
             parts.append(
-                '<span class="%s"><a class="name" href="switch:%s">%s%s</a>'
-                '<a class="x" href="close:%s">×</a></span>'
-                % (classes, session.id, dot, label, session.id)
+                '<span class="%s"><a class="name" href="switch:%s">%s%s</a>%s</span>'
+                % (classes, session.id, dot, label, close)
             )
         parts.append('<a class="new" href="new">+</a><a class="new" href="menu">▾</a>')
         body = (
@@ -504,7 +551,7 @@ class Dock(object):
 
     def on_tab_click(self, href):
         action, _, sid = href.partition(":")
-        session = _sessions.get(sid)
+        session = next((s for s in self.sessions if s.id == sid), None)
         if action == "switch" and session:
             self.activate(session)
         elif action == "close" and session:
@@ -531,7 +578,7 @@ class Dock(object):
         view, theme = self.view, self.theme
         if theme is None:
             return
-        bold_as_bright = bool(settings().get("bold_as_bright", True))
+        bold_as_bright = bool(option("bold_as_bright", True))
         cache = {}
         fills, underlines, used = {}, {}, {}
         for y, (_, runs) in enumerate(screen.rows):
@@ -654,7 +701,7 @@ class TermdockNewCommand(sublime_plugin.WindowCommand):
             sublime.error_message("TermDock: none of the configured profiles are installed.")
             return
         if profile == "default":
-            dock_for(self.window).open(default_profile(profiles))
+            dock_for(self.window).open(default_profile(profiles, self.window))
             return
         if profile:
             match = [p for p in profiles if p["name"] == profile]
@@ -767,11 +814,73 @@ class TermdockSendSelectionCommand(sublime_plugin.TextCommand):
             dock.active.send("key", key="enter")
 
 
+def _save_option(key, value):
+    settings().set(key, value)
+    sublime.save_settings(SETTINGS_FILE)
+
+
+class TermdockSelectThemeCommand(sublime_plugin.WindowCommand):
+    """Pick the terminal theme from a list, previewing as you move."""
+
+    def run(self):
+        names = ["auto"] + sorted((settings().get("themes") or {}).keys())
+        original = settings().get("theme") or "auto"
+        hints = {"auto": "Follow the Sublime colour scheme"}
+        items = [[name, hints.get(name, "Fixed theme")] for name in names]
+
+        def preview(index):
+            if index >= 0:
+                settings().set("theme", names[index])  # triggers a repaint
+
+        def done(index):
+            _save_option("theme", names[index] if index >= 0 else original)
+
+        start = names.index(original) if original in names else 0
+        self.window.show_quick_panel(items, done, 0, start, preview)
+
+
+class TermdockSelectDefaultShellCommand(sublime_plugin.WindowCommand):
+    """Pick which profile the toggle key and the + button open."""
+
+    def run(self):
+        profiles = available_profiles()
+        if not profiles:
+            sublime.error_message("TermDock: none of the configured profiles are installed.")
+            return
+        items = [[p["name"], " ".join(p["cmd"])] for p in profiles]
+
+        def done(index):
+            if index >= 0:
+                current = settings().get("default_profile")
+                if isinstance(current, dict):  # keep the other platforms' choices
+                    current = dict(current)
+                    current[sublime.platform()] = profiles[index]["name"]
+                else:
+                    current = profiles[index]["name"]
+                _save_option("default_profile", current)
+
+        self.window.show_quick_panel(items, done)
+
+
 class TermdockListener(sublime_plugin.EventListener):
     def on_activated(self, view):
         window = view.window()
         if window is not None:
             _panel_focus[window.id()] = bool(view.settings().get("termdock_view"))
+
+    def on_query_context(self, view, key, operator, operand, match_all):
+        # Key bindings that send a key to the terminal carry this context, so
+        # "passthrough_keys" can hand individual keys back to Sublime.
+        if key == "termdock.sends":
+            return operand not in (option("passthrough_keys", []) or [])
+        return None
+
+    def on_selection_modified_async(self, view):
+        if not view.settings().get("termdock_view") or not option("copy_on_select", False):
+            return
+        text = "\n".join(view.substr(r) for r in view.sel() if not r.empty())
+        if text:
+            sublime.set_clipboard(text)
 
     def on_pre_close_window(self, window):
         dock = _docks.pop(window.id(), None)

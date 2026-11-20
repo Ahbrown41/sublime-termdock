@@ -26,8 +26,14 @@ def bind(keys, command, args=None, context=IN_TERM, extra_context=None):
     return entry
 
 
+def sends(keys):
+    """Context that lets the "passthrough_keys" setting give a key back to Sublime."""
+    return [{"key": "termdock.sends", "operator": "equal", "operand": keys}]
+
+
 def key(name, mods):
-    return bind("+".join(mods + [name]), "termdock_key", {"key": name, "mods": mods})
+    keys = "+".join(mods + [name])
+    return bind(keys, "termdock_key", {"key": name, "mods": mods}, extra_context=sends(keys))
 
 
 def build(platform):
@@ -48,7 +54,7 @@ def build(platform):
             out.append(key(letter, ["alt"]))
     for sym in ["space", "\\", "]", "/", "-"]:
         args = {"key": " " if sym == "space" else sym, "mods": ["ctrl"]}
-        out.append(bind("ctrl+" + sym, "termdock_key", args))
+        out.append(bind("ctrl+" + sym, "termdock_key", args, extra_context=sends("ctrl+" + sym)))
 
     # Later entries win, so the dock's own shortcuts go last.
     out.append(bind("shift+pageup", "termdock_scroll", {"pages": 1}))

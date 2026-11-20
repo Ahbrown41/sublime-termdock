@@ -49,7 +49,24 @@ The plugin looks for `bin/termdockd-<os>-<arch>`, then `bin/termdockd`, then `te
 
 All shortcuts except the toggle only apply while the dock has focus. Everything is also in the command palette under `TermDock:`, including **Rename Terminal**, **Send Selection to Terminal** and **Open Scrollback in Buffer** (the whole scrollback as a normal, searchable buffer).
 
-Settings: command palette → `Preferences: TermDock Settings`. See [`TermDock.sublime-settings`](TermDock.sublime-settings) for every option.
+## Configure
+
+**Preferences → Package Settings → TermDock** has Settings, Key Bindings, Select Theme… and Select Default Shell…. The same entries are in the command palette, and the terminal commands are under **Tools → TermDock**.
+
+| Area | Options |
+|---|---|
+| Shells | `profiles`, `default_profile`, `start_directory`, `env` |
+| Tabs and lifecycle | `close_on_exit`, `confirm_close`, `hide_on_last_close`, `tab_title`, `tab_max_length`, `tab_close_button` |
+| Look | `theme`, `themes`, `theme_overrides`, `font_face`, `font_size`, `line_padding_top` / `_bottom`, `padding`, `block_caret`, `caret_style`, `bold_as_bright` |
+| Behaviour | `copy_on_select`, `bell`, `passthrough_keys`, `scrollback_lines` |
+
+[`TermDock.sublime-settings`](TermDock.sublime-settings) documents each one. Changes apply as soon as you save. `passthrough_keys` hands keys back to Sublime (for example `["ctrl+p", "ctrl+b"]`) instead of sending them to the shell.
+
+A project can override any option in its `.sublime-project`:
+
+```json
+{ "settings": { "termdock": { "default_profile": "zsh", "env": { "APP_ENV": "dev" } } } }
+```
 
 ### Adding a shell
 

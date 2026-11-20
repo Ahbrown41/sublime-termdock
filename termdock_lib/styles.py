@@ -154,6 +154,31 @@ def palette_from_style(style):
     )
 
 
+def apply_overrides(palette, overrides):
+    """Apply user colour overrides on top of any palette (including "auto").
+
+    overrides: background / foreground / caret / selection, and "ansi" as
+    either a list (null entries are left alone) or a map of index -> colour.
+    """
+    if not isinstance(overrides, dict):
+        return palette
+    for name in ("background", "foreground", "caret", "selection"):
+        colour = parse_color(overrides.get(name))
+        if colour:
+            setattr(palette, name, colour)
+    ansi = overrides.get("ansi")
+    pairs = ansi.items() if isinstance(ansi, dict) else enumerate(ansi or [])
+    for index, value in pairs:
+        try:
+            index = int(index)
+        except (TypeError, ValueError):
+            continue
+        colour = parse_color(value)
+        if colour and 0 <= index < 16:
+            palette.ansi[index] = colour
+    return palette
+
+
 class Style(object):
     """A resolved run style: concrete colours plus the flags Sublime can draw."""
 

@@ -169,6 +169,9 @@ class Window(object):
     def focus_view(self, view):
         self.focused = view
 
+    def project_data(self):
+        return {"settings": {"termdock": {"env": {"FROM_PROJECT": "proj"}}}}
+
     def extract_variables(self):
         return {"folder": _tmp}
 
@@ -200,6 +203,10 @@ def _install_fake_sublime():
     sublime.error_message = lambda msg: (_ for _ in ()).throw(AssertionError(msg))
     sublime.expand_variables = lambda value, variables: value
     sublime.get_clipboard = lambda: "pasted"
+    sublime.clipboard = []
+    sublime.set_clipboard = sublime.clipboard.append
+    sublime.ok_cancel_dialog = lambda msg, ok="": True
+    sublime.save_settings = lambda name: None
 
     # Like Sublime, only report a new file as a resource a little after it
     # appears on disk (the index is asynchronous).
@@ -217,7 +224,14 @@ def _install_fake_sublime():
         "profiles": [{"name": "sh", "cmd": ["sh"], "env": {"PS1": "$ "}}],
         "sidecar_path": BINARY,
         "theme": "auto",
+        "close_on_exit": "success",
+        "confirm_close": True,
+        "env": {"FROM_SETTINGS": "glob"},
+        "theme_overrides": {"ansi": {"1": "#ff0000"}},
+        "passthrough_keys": ["ctrl+p"],
+        "copy_on_select": True,
     })
+    sublime.conf = conf
     sublime.load_settings = lambda name: conf
 
     class Phantom(object):
@@ -308,14 +322,40 @@ class PluginSmokeTest(unittest.TestCase):
         self.assertIn("\nred ok", view.text)
         self.assertTrue(any(k.startswith("td:") for k in view.regions))
 
+        # options: project settings override the settings file; keys can be
+        # handed back to Sublime; selecting copies
+        for ch in "echo $FROM_PROJECT-$FROM_SETTINGS":
+            view.run_command("termdock_text", {"character": ch})
+        view.run_command("termdock_key", {"key": "enter"})
+        self.pump(lambda: "\nproj-\n" in view.text + "\n", "project env override")
+        listener = td.TermdockListener()
+        self.assertFalse(listener.on_query_context(view, "termdock.sends", 0, "ctrl+p", False))
+        self.assertTrue(listener.on_query_context(view, "termdock.sends", 0, "ctrl+c", False))
+        self.assertIsNone(listener.on_query_context(view, "other", 0, "x", False))
+        start = view.text.index("red ok")
+        view.sel().clear()
+        view.sel().add(Region(start, start + 3))
+        listener.on_selection_modified_async(view)
+        self.assertEqual(sys.modules["sublime"].clipboard, ["red"])
+        view.sel().clear()
+
+        # a failing program keeps its tab (close_on_exit: "success")
+        for ch in "exit 7":
+            view.run_command("termdock_text", {"character": ch})
+        view.run_command("termdock_key", {"key": "enter"})
+        self.pump(lambda: first.exited, "kept tab")
+        self.assertIn("sh (exited)", dock.phantoms.phantoms[0].content)
+        self.assertEqual(len(dock.sessions), 2)
+        window.run_command("termdock_close")
+        self.assertEqual(len(dock.sessions), 1)
+        self.pump(lambda: "$" in view.text and "red ok" not in view.text, "second tab shown")
+
         view.run_command("termdock_paste")
         self.pump(lambda: "pasted" in view.text, "paste")
 
-        # closing both tabs hides the panel
+        # closing the last tab hides the panel (confirm_close is answered yes)
         window.run_command("termdock_close")
-        self.pump(lambda: len(dock.sessions) == 1, "first close")
-        window.run_command("termdock_close")
-        self.pump(lambda: not dock.sessions, "second close")
+        self.pump(lambda: not dock.sessions, "last close")
         self.assertIsNone(window.active_panel())
         self.assertEqual(view.regions, {})
 

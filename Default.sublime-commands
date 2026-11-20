@@ -8,6 +8,16 @@
 	{ "caption": "TermDock: Rename Terminal", "command": "termdock_rename" },
 	{ "caption": "TermDock: Open Scrollback in Buffer", "command": "termdock_open_scrollback" },
 	{ "caption": "TermDock: Send Selection to Terminal", "command": "termdock_send_selection" },
+	{ "caption": "TermDock: Select Theme", "command": "termdock_select_theme" },
+	{ "caption": "TermDock: Select Default Shell", "command": "termdock_select_default_shell" },
+	{
+		"caption": "Preferences: TermDock Key Bindings",
+		"command": "edit_settings",
+		"args": {
+			"base_file": "${packages}/TermDock/Default ($platform).sublime-keymap",
+			"default": "[\n\t$0\n]\n"
+		}
+	},
 	{
 		"caption": "Preferences: TermDock Settings",
 		"command": "edit_settings",

@@ -1,4 +1,12 @@
+// TermDock settings.
+//
+// Edit your own copy via Preferences > Package Settings > TermDock > Settings.
+// A project can override any of these under
+//   "settings": { "termdock": { "default_profile": "zsh", ... } }
+// in its .sublime-project file.
 {
+	// ---- Shells -----------------------------------------------------------
+
 	// Shells offered in the "new terminal" list, in order. A profile is skipped
 	// when its command is not installed or "platforms" excludes this OS.
 	//   name       tab label
@@ -22,6 +30,30 @@
 	// Profile opened by the toggle key and the "+" button. A name, or one name
 	// per platform. null picks the first usable profile.
 	"default_profile": { "linux": "bash", "osx": "zsh", "windows": "PowerShell" },
+
+	// Where a new terminal starts when its profile has no "cwd":
+	// "project" (project folder, else the file's folder), "file" (the current
+	// file's folder, else the project folder) or "home".
+	"start_directory": "project",
+
+	// Environment variables added to every terminal (profiles can add more).
+	"env": {},
+
+	// What happens to a tab when its program ends: "always" close it,
+	// "success" keeps it only if the program failed, "never" keeps it so the
+	// output stays readable (close it yourself).
+	"close_on_exit": "always",
+
+	// Ask before closing a terminal that is still running.
+	"confirm_close": false,
+
+	// Hide the dock when the last terminal closes.
+	"hide_on_last_close": true,
+
+	// Lines of scrollback kept per terminal.
+	"scrollback_lines": 10000,
+
+	// ---- Appearance -------------------------------------------------------
 
 	// "auto" follows the editor: background, text, caret, selection and the
 	// ANSI colours are taken from the active Sublime colour scheme and update
@@ -48,9 +80,22 @@
 		}
 	},
 
+	// Colour tweaks applied on top of whichever theme is active, including
+	// "auto". Any of background / foreground / caret / selection, and "ansi"
+	// as a map of palette index (0-15) to colour, e.g.
+	//   "theme_overrides": { "background": "#101014", "ansi": { "4": "#5c9cf5" } }
+	"theme_overrides": {},
+
 	// Font for the terminal. Empty / 0 uses the editor's font.
 	"font_face": "",
 	"font_size": 0,
+
+	// Extra pixels above / below each line (0 uses the editor's setting).
+	"line_padding_top": 0,
+	"line_padding_bottom": 0,
+
+	// Space in pixels between the panel edge and the text.
+	"padding": 4,
 
 	// Caret look: "block_caret" true for a block, and any Sublime "caret_style"
 	// ("smooth", "phase", "blink", "solid").
@@ -63,8 +108,26 @@
 	// Tab labels: "profile" (profile name) or "title" (title set by the shell).
 	"tab_title": "profile",
 
-	// Lines of scrollback kept per terminal.
-	"scrollback_lines": 10000,
+	// Longest tab label, in characters.
+	"tab_max_length": 32,
+
+	// Show the × on each tab.
+	"tab_close_button": true,
+
+	// ---- Behaviour --------------------------------------------------------
+
+	// Copy to the clipboard as soon as text is selected in the terminal.
+	"copy_on_select": false,
+
+	// What a terminal bell does: "status" (message in the status bar) or "none".
+	"bell": "status",
+
+	// Keys the terminal should NOT capture, so Sublime handles them as usual,
+	// e.g. ["ctrl+p", "ctrl+b", "f11"]. Written the way the key appears in
+	// Preferences > Package Settings > TermDock > Key Bindings.
+	"passthrough_keys": [],
+
+	// ---- Advanced ---------------------------------------------------------
 
 	// Path to the termdockd binary. Empty looks in the package's bin/ folder,
 	// then on PATH.
