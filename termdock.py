@@ -161,10 +161,10 @@ class Theme(object):
     def write(self):
         doc = styles.scheme("TermDock " + self.name, self.palette, self.styles.values())
         os.makedirs(os.path.dirname(self.file), exist_ok=True)
-        tmp = self.file + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as handle:
+        # Written in place (no temp file + rename): Sublime's file watcher
+        # tracks this path and a rename can make it lose the resource.
+        with open(self.file, "w", encoding="utf-8") as handle:
             json.dump(doc, handle)
-        os.replace(tmp, self.file)
 
 
 def _editor_style(window, panel):
@@ -445,8 +445,25 @@ class Dock(object):
         else:
             name = settings().get("theme") or "auto"
         self.theme = theme_for(name, self.window, self.view)
-        if self.view.settings().get("color_scheme") != self.theme.resource:
-            self.view.settings().set("color_scheme", self.theme.resource)
+        self._use_scheme(self.theme, 60)
+
+    def _use_scheme(self, theme, tries):
+        """Point the panel at the theme's generated scheme file.
+
+        Sublime indexes new files in Packages/ asynchronously, and shows an
+        error dialog if a view names a scheme it has not indexed yet. So wait
+        until the resource is visible before using a freshly created file.
+        """
+        if self.theme is not theme:
+            return  # superseded by a newer theme
+        if self.view.settings().get("color_scheme") == theme.resource:
+            return
+        if theme.resource in sublime.find_resources(os.path.basename(theme.file)):
+            self.view.settings().set("color_scheme", theme.resource)
+        elif tries > 0:
+            sublime.set_timeout(lambda: self._use_scheme(theme, tries - 1), 50)
+        else:
+            print("TermDock: colour scheme %s never appeared; using the default" % theme.resource)
 
     def refresh_theme(self):
         """Re-derive colours, e.g. after the editor's colour scheme changed."""

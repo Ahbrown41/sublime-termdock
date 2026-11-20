@@ -200,6 +200,19 @@ def _install_fake_sublime():
     sublime.error_message = lambda msg: (_ for _ in ()).throw(AssertionError(msg))
     sublime.expand_variables = lambda value, variables: value
     sublime.get_clipboard = lambda: "pasted"
+
+    # Like Sublime, only report a new file as a resource a little after it
+    # appears on disk (the index is asynchronous).
+    seen = {}
+
+    def find_resources(pattern):
+        path = os.path.join(_tmp, "User", "TermDock", pattern)
+        if not os.path.exists(path):
+            return []
+        seen[path] = seen.get(path, 0) + 1
+        return ["Packages/User/TermDock/" + pattern] if seen[path] > 2 else []
+
+    sublime.find_resources = find_resources
     conf = Settings({
         "profiles": [{"name": "sh", "cmd": ["sh"], "env": {"PS1": "$ "}}],
         "sidecar_path": BINARY,
@@ -257,9 +270,12 @@ class PluginSmokeTest(unittest.TestCase):
         view = window.panel
         self.assertEqual(dock.size, (40, 7))
         self.assertTrue(view.read_only)
-        self.assertIn("Packages/User/TermDock/auto.hidden-color-scheme", view.settings()["color_scheme"])
+        # the scheme is only applied once Sublime has indexed the new file
+        self.assertNotIn("color_scheme", view.settings())
 
         self.pump(lambda: "$" in view.text, "prompt")
+        self.pump(lambda: view.settings().get("color_scheme") ==
+                  "Packages/User/TermDock/auto.hidden-color-scheme", "colour scheme")
         # line 0 is reserved for the tab strip; the grid follows
         self.assertEqual(view.text.split("\n")[0], "")
         self.assertEqual(view.text.count("\n"), 7)
