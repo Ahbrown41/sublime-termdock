@@ -24,13 +24,17 @@ PANEL = "termdock"
 PANEL_ID = "output." + PANEL
 SETTINGS_FILE = "TermDock.sublime-settings"
 PREFS_FILE = "Preferences.sublime-settings"
-# Blank lines kept above the tab strip when wheel scrolling is on. They give
-# the panel room to scroll natively, which is how a wheel turn is noticed.
-WHEEL_PAD_LINES = 40
+# The panel buffer is: the history lines, the tab strip line, then the live
+# screen rows. Sublime scrolls it natively.
+FIRST_HISTORY_LINE = 0
+# History regions are grouped in blocks of this many lines so that adding
+# output only touches the newest block's region lists.
+HISTORY_BLOCK = 256
+# While a full-screen program runs, the wheel is polled this often.
 WHEEL_POLL_MS = 30
 # Extra lines of headroom so the tab strip phantom never forces a scroll.
 SLACK_LINES = 1
-POLL_MS = 250
+POLL_MS = 150
 
 _sidecar = None
 _docks = {}         # window id -> Dock
@@ -119,10 +123,10 @@ def _dispatch(event):
         return
     dock = session.dock
     if kind == "frame":
-        changed = session.screen.apply(event)
+        delta = session.screen.apply(event)
         if dock.active is session:
-            dock.paint(changed)
-        elif event.get("rows") and not session.unseen:
+            dock.paint(delta)
+        elif (event.get("rows") or event.get("hist")) and not session.unseen:
             session.unseen = True
             dock.draw_tabs()
     elif kind == "title":
@@ -294,7 +298,7 @@ class Session(object):
         self.closing = False   # the user asked to close it
         self.start_dir = ""
         self.pending_link = None  # (path, line, col) waiting for the cwd reply
-        self.screen = Screen()
+        self.screen = Screen(max_history=max(100, int(option("scrollback_lines", 10000))))
 
     def label(self):
         if self.name:
@@ -320,12 +324,12 @@ class Dock(object):
         self.size = (80, 24)
         self.theme = None
         self.region_keys = set()
-        self.wheel_ok = True
-        self.pad = 0
-        self.homed = False
+        self.history_lines = 0     # history lines currently in the buffer
+        self.history_keys = {}     # block number -> region keys used by it
+        self.following = True      # viewport sticks to the live screen
         self.wheel_acc = 0.0
-        self.stuck = 0
         self.last_y = None
+        self.still = 0
         self.view = self._make_view()
         self.phantoms = sublime.PhantomSet(self.view, "termdock_tabs")
         self.polling = False
@@ -377,56 +381,53 @@ class Dock(object):
                 prefs.erase(key)  # fall back to the editor's own setting
         prefs.set("block_caret", bool(option("block_caret", True)))
         prefs.set("margin", int(option("padding", 4)))
-        self.pad = WHEEL_PAD_LINES if option("mouse_wheel_scroll", True) and self.wheel_ok else 0
+
+    # -- scrolling ----------------------------------------------------------
 
     @property
-    def header(self):
-        """Lines above the grid: wheel padding plus the tab strip line."""
-        return self.pad + 1
+    def strip_line(self):
+        """Buffer line that holds the tab strip (just above the live screen)."""
+        return FIRST_HISTORY_LINE + self.history_lines
 
-    def home(self):
-        """Scroll the panel so the tab strip is its first visible line."""
-        if self.pad:
-            self.view.set_viewport_position((0, self.pad * self.view.line_height()), False)
-        self.homed = True
+    def home_y(self):
+        """Viewport position that puts the tab strip at the top of the panel."""
+        return self.view.text_to_layout(self.view.text_point(self.strip_line, 0))[1]
+
+    def follow(self):
+        """Jump to the live screen and stay there as output arrives."""
+        self.following = True
         self.wheel_acc = 0.0
+        self.view.set_viewport_position((0, self.home_y()), False)
 
-    def check_wheel(self):
-        """Turn native scrolling of the panel into terminal scrollback.
-
-        Sublime has no scroll event, so the panel is given room to scroll,
-        watched, and snapped back; the distance moved becomes lines.
-        """
-        if not self.pad or not self.visible():
+    def note_viewport(self):
+        """Notice the user scrolling away from the live screen (so new output
+        stops pulling the view back) and scrolling back down to it."""
+        if not self.visible():
             return
         line = self.view.line_height()
-        if line <= 0:
+        y = self.view.viewport_position()[1]
+        home = self.home_y()
+        alt = bool(self.active and self.active.screen.alt)
+        if alt:
+            # Full-screen program: there is no history to show. Hold the view
+            # on the screen and hand wheel movement to the program as arrows.
+            if abs(y - home) >= 0.5 and line > 0:
+                self.view.set_viewport_position((0, home), False)
+                self.wheel_acc += (home - y) / line * float(option("wheel_speed", 1.0))
+                lines = int(self.wheel_acc)
+                if lines:
+                    self.wheel_acc -= lines
+                    self.active.send("wheel", delta=lines)
+            self.following = True
             return
-        target = self.pad * line
-        x, y = self.view.viewport_position()
-        dy = y - target
-        if abs(dy) < 0.5 and abs(x) < 0.5:
-            self.stuck = 0
-            return
-        # If the panel is exactly where it was before the last snap-back,
-        # the snap-back is not taking effect; stop rather than scroll forever.
-        self.stuck = self.stuck + 1 if y == self.last_y else 0
+        if self.following:
+            if y < home - line * 0.5:
+                self.following = False     # scrolled up into the history
+        self.still = self.still + 1 if y == self.last_y else 0
         self.last_y = y
-        if self.stuck >= 4:
-            print("TermDock: mouse wheel scrolling disabled (panel will not hold its position)")
-            self.wheel_ok = False
-            self.refresh_theme()
-            return
-        self.view.set_viewport_position((0, target), False)
-        if not self.homed or abs(dy) > target * 0.9:
-            self.homed = True
-            self.wheel_acc = 0.0
-            return
-        self.wheel_acc += -dy / line * float(option("wheel_speed", 1.0))
-        lines = int(self.wheel_acc)
-        if lines and self.active:
-            self.wheel_acc -= lines
-            self.active.send("scroll", delta=lines, wheel=True)
+        if self.still >= 2 and y != home and y > home - line * 0.5:
+            # came to rest at (or past) the bottom: snap onto the live screen
+            self.follow()
 
     def visible(self):
         return self.window.active_panel() == PANEL_ID
@@ -436,10 +437,9 @@ class Dock(object):
         if focus:
             self.window.focus_view(self.view)
         self._start_polling()
-        self.homed = False
         # The panel has no size until it is laid out; measure once it is.
         sublime.set_timeout(self.check_size, 50)
-        sublime.set_timeout(self.home, 50)
+        sublime.set_timeout(self.follow, 50)
 
     def hide(self):
         self.window.run_command("hide_panel", {"panel": PANEL_ID})
@@ -470,19 +470,20 @@ class Dock(object):
             return
         self.polling = True
 
-        state = {"n": 0}
+        state = {"elapsed": 0}
 
         def tick():
             if not self.sessions or _docks.get(self.window.id()) is not self:
                 self.polling = False
                 return
-            # Fast ticks watch the wheel; the size check runs at POLL_MS.
-            interval = WHEEL_POLL_MS if self.pad else POLL_MS
-            state["n"] += 1
-            if state["n"] * interval >= POLL_MS:
-                state["n"] = 0
+            # Poll faster while a full-screen program wants the wheel.
+            alt = bool(self.active and self.active.screen.alt)
+            interval = WHEEL_POLL_MS if alt else POLL_MS
+            state["elapsed"] += interval
+            if state["elapsed"] >= POLL_MS:
+                state["elapsed"] = 0
                 self.check_size()
-            self.check_wheel()
+            self.note_viewport()
             sublime.set_timeout(tick, interval)
 
         sublime.set_timeout(tick, POLL_MS)
@@ -591,8 +592,8 @@ class Dock(object):
         """Re-derive colours, e.g. after the editor's colour scheme changed."""
         self.apply_view_settings()
         self.apply_theme()
-        self.draw_tabs()
         self.paint(None)
+        self.draw_tabs()
 
     # -- painting -----------------------------------------------------------
 
@@ -621,8 +622,12 @@ class Dock(object):
             ".new { padding: 1px 6px; }"
             "</style>%s</body>" % "".join(parts)
         )
-        self._apply([])  # make sure the tab strip's line exists
-        at = self.view.text_point(self.pad, 0)
+        if self.view.size() == 0:
+            self.paint(None)  # lay the buffer out so the strip has a line
+        # The strip's line holds one space and the phantom sits after it, so
+        # text inserted at the start of the line (new history) always pushes
+        # the phantom down with it.
+        at = self.view.text_point(self.strip_line, 0) + 1
         self.phantoms.update([
             sublime.Phantom(sublime.Region(at, at), body, sublime.LAYOUT_INLINE, self.on_tab_click)
         ])
@@ -643,26 +648,119 @@ class Dock(object):
             return
         self.window.focus_view(self.view)
 
-    def paint(self, changed):
-        """Draw the active session. changed is a list of row indexes, or None
-        to redraw everything."""
+    def paint(self, delta):
+        """Draw the active session. delta says what a frame changed; None
+        (or a reset) rebuilds the whole buffer."""
+        view = self.view
         screen = self.active.screen if self.active else Screen()
-        if changed is None:
+        full = delta is None or delta.reset
+        if not full:
+            # catch the user scrolling away before this output moves the view
+            self.note_viewport()
+
+        if full:
+            history = list(screen.history)
             rows = [[y, text] for y, (text, _) in enumerate(screen.rows)]
+            trimmed, before = 0, 0
         else:
+            history = delta.history
+            trimmed = min(delta.trimmed, self.history_lines + len(history))
+            before = self.history_lines
+            changed = range(len(screen.rows)) if delta.rows is None else delta.rows
             rows = [[y, screen.rows[y][0]] for y in changed if y < len(screen.rows)]
-        self._apply(rows)
+
+        y_before = view.viewport_position()[1]
+        view.run_command("termdock_apply", {
+            "reset": full,
+            "history_lines": before,
+            "history": [text for text, _ in history],
+            "trim": trimmed,
+            "rows": rows,
+            "n": len(screen.rows),
+        })
+        self.history_lines = before + len(history) - trimmed
+
+        if full:
+            for keys in self.history_keys.values():
+                for key in keys:
+                    view.erase_regions(key)
+            self.history_keys = {}
+            first_abs = screen.history_base
+        else:
+            first_abs = screen.history_base + len(screen.history) - len(history)
+        self._paint_history(screen, history, first_abs)
+        if trimmed:
+            self._forget_history_before(screen.history_base)
         self._paint_styles(screen)
         self.place_cursor()
 
-    def _apply(self, rows):
-        screen = self.active.screen if self.active else Screen()
-        header = self.header
-        rebuilt = self.view.settings().get("termdock_header") != header
-        self.view.run_command("termdock_apply", {"rows": rows, "n": len(screen.rows), "header": header})
-        if rebuilt:
-            self.homed = False
-            sublime.set_timeout(self.home, 0)
+        if full or self.following:
+            self.follow()
+        elif trimmed:
+            # lines vanished above the view: keep what the user is reading still
+            shift = trimmed * view.line_height()
+            view.set_viewport_position((0, max(0, y_before - shift)), False)
+        if full:
+            self.draw_tabs()
+
+    def _styles_for(self, runs, cache):
+        """Resolve a line's runs to (start, length, Style) for the theme."""
+        bold_as_bright = bool(option("bold_as_bright", True))
+        out = []
+        for start, length, fg, bg, attrs in runs:
+            key = (fg, bg, attrs)
+            if key not in cache:
+                cache[key] = styles.resolve(fg, bg, attrs, self.theme.palette, bold_as_bright)
+            if cache[key] is not None:
+                out.append((start, length, cache[key]))
+        return out
+
+    def _add_regions(self, prefix, fills, underlines, merge=False):
+        """Add fill and underline regions per scope; returns the keys used."""
+        view, keys = self.view, set()
+        for kind, groups, flags in (
+            ("", fills, sublime.DRAW_NO_OUTLINE | NO_UNDO),
+            ("u", underlines,
+             sublime.DRAW_NO_FILL | sublime.DRAW_NO_OUTLINE | sublime.DRAW_SOLID_UNDERLINE | NO_UNDO),
+        ):
+            for scope, regions in groups.items():
+                key = "%s%s:%s" % (prefix, kind, scope)
+                keys.add(key)
+                if merge:
+                    regions = view.get_regions(key) + regions
+                view.add_regions(key, regions, scope, "", flags)
+        return keys
+
+    def _paint_history(self, screen, lines, first_abs):
+        """Colour newly added history lines. They never change afterwards, so
+        their regions are added once, grouped into blocks of lines."""
+        if self.theme is None or not lines:
+            return
+        view, cache, used = self.view, {}, {}
+        blocks = {}   # block -> (fills, underlines)
+        first_line = FIRST_HISTORY_LINE + (first_abs - screen.history_base)
+        for i, (_, runs) in enumerate(lines):
+            if not runs:
+                continue
+            base = view.text_point(first_line + i, 0)
+            fills, underlines = blocks.setdefault((first_abs + i) // HISTORY_BLOCK, ({}, {}))
+            for start, length, style in self._styles_for(runs, cache):
+                scope = style.scope()
+                used[scope] = style
+                region = sublime.Region(base + start, base + start + length)
+                fills.setdefault(scope, []).append(region)
+                if style.underline:
+                    underlines.setdefault(scope, []).append(region)
+        self.theme.ensure(used.values())
+        for block, (fills, underlines) in blocks.items():
+            keys = self._add_regions("tdh%d" % block, fills, underlines, merge=True)
+            self.history_keys.setdefault(block, set()).update(keys)
+
+    def _forget_history_before(self, first_abs):
+        """Drop the region keys of blocks whose lines have all been trimmed."""
+        for block in [b for b in self.history_keys if (b + 1) * HISTORY_BLOCK <= first_abs]:
+            for key in self.history_keys.pop(block):
+                self.view.erase_regions(key)
 
     def open_file(self, session, path, line, col):
         """Open a file named in terminal output, relative to the shell's
@@ -675,43 +773,26 @@ class Dock(object):
         self.window.open_file("%s:%d:%d" % (found, line, col), sublime.ENCODED_POSITION)
 
     def _paint_styles(self, screen):
+        """Colour the live screen rows (redone every frame)."""
         view, theme = self.view, self.theme
         if theme is None:
             return
-        bold_as_bright = bool(option("bold_as_bright", True))
-        cache = {}
-        fills, underlines, used = {}, {}, {}
+        cache, used = {}, {}
+        fills, underlines = {}, {}
+        first = self.strip_line + 1
         for y, (_, runs) in enumerate(screen.rows):
             if not runs:
                 continue
-            base = view.text_point(y + self.header, 0)
-            for start, length, fg, bg, attrs in runs:
-                key = (fg, bg, attrs)
-                if key not in cache:
-                    cache[key] = styles.resolve(fg, bg, attrs, theme.palette, bold_as_bright)
-                style = cache[key]
-                if style is None:
-                    continue
+            base = view.text_point(first + y, 0)
+            for start, length, style in self._styles_for(runs, cache):
                 scope = style.scope()
                 used[scope] = style
                 region = sublime.Region(base + start, base + start + length)
                 fills.setdefault(scope, []).append(region)
                 if style.underline:
                     underlines.setdefault(scope, []).append(region)
-
         theme.ensure(used.values())
-        keys = set()
-        for scope, regions in fills.items():
-            key = "td:" + scope
-            keys.add(key)
-            view.add_regions(key, regions, scope, "", sublime.DRAW_NO_OUTLINE | NO_UNDO)
-        for scope, regions in underlines.items():
-            key = "tdu:" + scope
-            keys.add(key)
-            view.add_regions(
-                key, regions, scope, "",
-                sublime.DRAW_NO_FILL | sublime.DRAW_NO_OUTLINE | sublime.DRAW_SOLID_UNDERLINE | NO_UNDO,
-            )
+        keys = self._add_regions("td", fills, underlines)
         for stale in self.region_keys - keys:
             view.erase_regions(stale)
         self.region_keys = keys
@@ -725,7 +806,7 @@ class Dock(object):
         selection.clear()
         cursor = self.active.screen.cursor if self.active else None
         if cursor is not None:
-            point = self.view.text_point(cursor[1] + self.header, 0) + cursor[0]
+            point = self.view.text_point(self.strip_line + 1 + cursor[1], 0) + cursor[0]
             selection.add(sublime.Region(point, point))
 
     def show_dump(self, session, text):
@@ -755,17 +836,33 @@ def _active_session(view):
 # --------------------------------------------------------------------------
 
 class TermdockApplyCommand(sublime_plugin.TextCommand):
-    """Internal: write changed rows into the panel."""
+    """Internal: edit the panel buffer for one frame.
 
-    def run(self, edit, rows, n, header=1):
+    Buffer lines: the history, the tab strip line (a single space), and
+    the n screen rows.
+    """
+
+    def run(self, edit, reset, history_lines, history, trim, rows, n):
         view = self.view
         view.set_read_only(False)
         try:
-            if view.settings().get("termdock_header") != header:
-                # layout changed (wheel padding on/off): start from scratch
+            if reset or view.size() == 0:
                 view.erase(edit, sublime.Region(0, view.size()))
-                view.settings().set("termdock_header", header)
-            want = n + header
+                view.insert(edit, 0, " ")       # the tab strip line
+                history_lines = 0
+            if history:
+                # Insert at the start of the strip line. Everything on and
+                # below it moves down; regions in the history above end
+                # before this point and are left alone.
+                at = view.text_point(FIRST_HISTORY_LINE + history_lines, 0)
+                view.insert(edit, at, "\n".join(history) + "\n")
+                history_lines += len(history)
+            if trim:
+                first = view.text_point(FIRST_HISTORY_LINE, 0)
+                view.erase(edit, sublime.Region(first, view.text_point(FIRST_HISTORY_LINE + trim, 0)))
+                history_lines -= trim
+            first_row = FIRST_HISTORY_LINE + history_lines + 1
+            want = first_row + n
             have = view.rowcol(view.size())[0] + 1
             if have < want:
                 view.insert(edit, view.size(), "\n" * (want - have))
@@ -773,7 +870,7 @@ class TermdockApplyCommand(sublime_plugin.TextCommand):
                 end = view.line(view.text_point(want - 1, 0)).end()
                 view.erase(edit, sublime.Region(end, view.size()))
             for y, text in rows:
-                line = view.line(view.text_point(y + header, 0))
+                line = view.line(view.text_point(first_row + y, 0))
                 if view.substr(line) != text:
                     view.replace(edit, line, text)
         finally:
@@ -857,6 +954,7 @@ class TermdockTextCommand(sublime_plugin.TextCommand):
         if session:
             session.send("text", text=character if character is not None else (text or ""))
             session.dock.place_cursor(force=True)
+            session.dock.follow()
 
 
 class TermdockKeyCommand(sublime_plugin.TextCommand):
@@ -865,6 +963,7 @@ class TermdockKeyCommand(sublime_plugin.TextCommand):
         if session:
             session.send("key", key=key, mods=mods or [])
             session.dock.place_cursor(force=True)
+            session.dock.follow()
 
 
 class TermdockPasteCommand(sublime_plugin.TextCommand):
@@ -873,22 +972,32 @@ class TermdockPasteCommand(sublime_plugin.TextCommand):
         if session:
             session.send("paste", text=sublime.get_clipboard())
             session.dock.place_cursor(force=True)
+            session.dock.follow()
 
 
 class TermdockScrollCommand(sublime_plugin.TextCommand):
-    """Scroll the scrollback: pages (fraction of the grid), lines, or to an end."""
+    """Scroll through the history from the keyboard: pages, lines, or to an end."""
 
     def run(self, edit, pages=0, lines=0, to=None):
-        session = _active_session(self.view)
-        if not session:
+        dock = dock_for(self.view.window(), create=False)
+        if not dock or not dock.active or dock.active.screen.alt:
             return
+        view = dock.view
+        line = view.line_height()
+        home = dock.home_y()
         if to == "bottom":
-            session.send("scroll", to=0)
-        elif to == "top":
-            session.send("scroll", to=10 ** 9)
+            dock.follow()
+            return
+        if to == "top":
+            target = 0
         else:
-            delta = int(lines + pages * max(1, len(session.screen.rows) - 1))
-            session.send("scroll", delta=delta)
+            page = max(line, view.viewport_extent()[1] - 2 * line)
+            target = view.viewport_position()[1] - (lines * line + pages * page)
+        if target >= home - line * 0.5:
+            dock.follow()
+        else:
+            dock.following = False
+            view.set_viewport_position((0, max(0, target)), True)
 
 
 class TermdockOpenScrollbackCommand(sublime_plugin.WindowCommand):

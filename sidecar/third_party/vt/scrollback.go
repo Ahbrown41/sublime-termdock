@@ -13,6 +13,27 @@ const DefaultScrollbackSize = 10000
 type Scrollback struct {
 	lines    []uv.Line
 	maxLines int
+	// TermDock patch: counters that let a client mirror the scrollback
+	// incrementally. total counts every line ever pushed; epoch changes
+	// whenever the buffer is cleared.
+	total uint64
+	epoch uint64
+}
+
+// Total returns how many lines have ever been pushed (TermDock patch).
+func (s *Scrollback) Total() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.total
+}
+
+// Epoch changes each time the scrollback is cleared (TermDock patch).
+func (s *Scrollback) Epoch() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.epoch
 }
 
 // NewScrollback creates a new scrollback buffer with the given maximum number of lines.
@@ -64,6 +85,7 @@ func (s *Scrollback) Push(line uv.Line) {
 		s.lines = s.lines[:kept]
 	}
 	s.lines = append(s.lines, cloned)
+	s.total++
 }
 
 // PushN adds n lines from the buffer starting at line y to the scrollback.
@@ -134,6 +156,7 @@ func (s *Scrollback) Clear() {
 		return
 	}
 	s.lines = s.lines[:0]
+	s.epoch++
 }
 
 // CellAt returns the cell at the given position in the scrollback buffer.

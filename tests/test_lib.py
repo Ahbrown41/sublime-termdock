@@ -125,18 +125,40 @@ class LinksTest(unittest.TestCase):
 
 
 class ScreenTest(unittest.TestCase):
-    def test_apply(self):
+    def test_rows_and_cursor(self):
         s = Screen()
-        changed = s.apply({"n": 3, "rows": [{"y": 0, "t": "a"}, {"y": 2, "t": "c", "r": [[0, 1, "1", "", 0]]}],
-                           "cur": {"x": 1, "y": 0, "vis": True}, "sb": 5, "off": 0})
-        self.assertIsNone(changed)  # first frame sizes the grid: full redraw
+        delta = s.apply({"n": 3, "rows": [{"y": 0, "t": "a"}, {"y": 2, "t": "c", "r": [[0, 1, "1", "", 0]]}],
+                         "cur": {"x": 1, "y": 0, "vis": True}})
+        self.assertIsNone(delta.rows)  # first frame sizes the grid: redraw all rows
         self.assertEqual([t for t, _ in s.rows], ["a", "", "c"])
         self.assertEqual(s.cursor, (1, 0))
-        changed = s.apply({"n": 3, "rows": [{"y": 1, "t": "b"}], "cur": {"vis": False}})
-        self.assertEqual(changed, [1])
+        delta = s.apply({"n": 3, "rows": [{"y": 1, "t": "b"}], "cur": {"vis": False}, "alt": True})
+        self.assertEqual(delta.rows, [1])
         self.assertIsNone(s.cursor)
-        self.assertIsNone(s.apply({"n": 2, "rows": []}))
+        self.assertTrue(s.alt)
+        self.assertIsNone(s.apply({"n": 2, "rows": []}).rows)
         self.assertEqual(len(s.rows), 2)
+
+    def test_history(self):
+        s = Screen(max_history=100)
+        delta = s.apply({"n": 1, "hist": [{"t": "h%d" % i, "r": [[0, 1, "1", "", 0]]} for i in range(50)]})
+        self.assertEqual((len(delta.history), delta.trimmed, delta.reset), (50, 0, False))
+        self.assertEqual(s.history[0], ("h0", [[0, 1, "1", "", 0]]))
+        # within the slack nothing is trimmed, so the view is not edited at both ends
+        delta = s.apply({"n": 1, "hist": [{"t": "h%d" % i} for i in range(50, 160)]})
+        self.assertEqual((delta.trimmed, len(s.history), s.history_base), (0, 160, 0))
+        # past it, the oldest lines go in one chunk
+        delta = s.apply({"n": 1, "hist": [{"t": "h%d" % i} for i in range(160, 170)]})
+        self.assertEqual((delta.trimmed, delta.reset, len(s.history), s.history_base), (70, False, 100, 70))
+        self.assertEqual(s.history[0][0], "h70")
+        # a flood bigger than everything held is a reset, not a patch
+        delta = s.apply({"n": 1, "hist": [{"t": "x%d" % i} for i in range(500)]})
+        self.assertTrue(delta.reset)
+        self.assertEqual((len(s.history), s.history_base, s.history[-1][0]), (100, 570, "x499"))
+        # the sidecar clearing its scrollback empties ours; indexes keep growing
+        delta = s.apply({"n": 1, "reset": True, "hist": [{"t": "new"}]})
+        self.assertTrue(delta.reset)
+        self.assertEqual((list(s.history), s.history_base), ([("new", [])], 670))
 
 
 def _sidecar_binary():

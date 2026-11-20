@@ -6,7 +6,7 @@ patches for bulk terminal output. `go.mod` points at them with `replace`.
 | Module | Upstream version | Patch |
 |---|---|---|
 | `github.com/charmbracelet/ultraviolet` | v0.0.0-20260303162955-0b88c25f3fff | `Buffer.DeleteLineArea`: rotate line slices for full-width scrolls instead of copying every cell |
-| `github.com/charmbracelet/x/vt` | v0.1.0 | `Scrollback.Push`: trim the scrollback in bulk instead of on every line; cheap inline test for trailing blank cells |
+| `github.com/charmbracelet/x/vt` | v0.1.0 | `Scrollback.Push`: trim the scrollback in bulk instead of on every line; cheap inline test for trailing blank cells; `Total()` / `Epoch()` counters so the plugin can mirror the scrollback incrementally |
 
 Search for "TermDock patch" to find the changes. Tests, docs and examples were
 left out of the copies. Drop this folder and the `replace` lines if upstream

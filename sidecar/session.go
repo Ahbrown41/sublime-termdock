@@ -23,6 +23,11 @@ const (
 	// frameInterval caps the frame rate under sustained output.
 	frameInterval = 16 * time.Millisecond
 
+	// floodLines history lines in one frame mean the program is flooding;
+	// frames are then spaced floodInterval apart.
+	floodLines    = 500
+	floodInterval = 80 * time.Millisecond
+
 	defaultScrollback = 10000
 )
 
@@ -33,14 +38,16 @@ type session struct {
 	cmd  *pty.Cmd
 	done func()
 
-	mu     sync.Mutex // guards em, cols, rows, offset, sent, lastSb
-	em     *vt.Emulator
-	cols   int
-	rows   int
-	offset int   // lines scrolled back from the live screen
-	lastSb int   // scrollback length at the last frame
-	sent   []row // rows as last sent to the plugin (nil entry = unknown)
-	sentOK []bool
+	mu   sync.Mutex // guards em, cols, rows, sent, histTotal, histEpoch
+	em   *vt.Emulator
+	cols int
+	rows int
+	// How much of the emulator's scrollback the plugin has been sent: the
+	// plugin keeps its own copy of the history so Sublime can scroll it.
+	histTotal uint64
+	histEpoch uint64
+	sent      []row // rows as last sent to the plugin (nil entry = unknown)
+	sentOK    []bool
 
 	dirty    chan struct{}
 	closed   chan struct{}
@@ -110,7 +117,6 @@ func newSession(req request, out *emitter, done func()) (*session, error) {
 		WorkingDirectory: func(dir string) {
 			out.emit(map[string]any{"ev": "cwd", "id": s.id, "cwd": dir})
 		},
-		AltScreen: func(bool) { s.offset = 0 },
 	})
 
 	go s.readLoop()
@@ -207,6 +213,7 @@ func (s *session) markDirty() {
 
 func (s *session) frameLoop() {
 	var last time.Time
+	interval := frameInterval
 	for {
 		select {
 		case <-s.closed:
@@ -214,8 +221,8 @@ func (s *session) frameLoop() {
 		case <-s.dirty:
 		}
 		wait := frameDelay
-		if since := time.Since(last); since < frameInterval && frameInterval-since > wait {
-			wait = frameInterval - since
+		if since := time.Since(last); since < interval && interval-since > wait {
+			wait = interval - since
 		}
 		select {
 		case <-s.closed:
@@ -227,7 +234,12 @@ func (s *session) frameLoop() {
 		case <-s.dirty:
 		default:
 		}
-		s.emitFrame()
+		// Under a flood of output send fewer, bigger frames: the editor has
+		// to insert every history line it is given.
+		interval = frameInterval
+		if s.emitFrame() > floodLines {
+			interval = floodInterval
+		}
 		last = time.Now()
 	}
 }
@@ -237,40 +249,43 @@ func (s *session) resetSent() {
 	s.sentOK = make([]bool, s.rows)
 }
 
-// emitFrame sends the rows that changed since the last frame.
-func (s *session) emitFrame() {
+// emitFrame sends the lines that scrolled into history and the screen rows
+// that changed since the last frame. It returns the number of history lines.
+func (s *session) emitFrame() int {
 	s.mu.Lock()
-	sbLen := s.em.ScrollbackLen()
-	// Keep the viewport anchored while scrolled back and output arrives.
-	if s.offset > 0 && sbLen > s.lastSb {
-		s.offset += sbLen - s.lastSb
+	sb := s.em.Scrollback()
+	sbLen := sb.Len()
+	reset := false
+	if epoch := sb.Epoch(); epoch != s.histEpoch {
+		// the scrollback was cleared: the plugin starts its copy afresh
+		s.histEpoch = epoch
+		s.histTotal = sb.Total() - uint64(sbLen)
+		reset = true
 	}
-	if s.offset > sbLen {
-		s.offset = sbLen
+	fresh := sb.Total() - s.histTotal
+	s.histTotal = sb.Total()
+	// Lines pushed and already trimmed again are simply gone.
+	lost := 0
+	if fresh > uint64(sbLen) {
+		lost = int(fresh - uint64(sbLen))
+		fresh = uint64(sbLen)
 	}
-	s.lastSb = sbLen
+	hist := make([]row, 0, fresh)
+	for abs := sbLen - int(fresh); abs < sbLen; abs++ {
+		r, _ := buildRow(0, s.cols, func(x int) *uv.Cell { return s.em.ScrollbackCellAt(x, abs) }, -1)
+		hist = append(hist, r)
+	}
 
 	pos := s.em.CursorPosition()
 	curVisible := !s.em.CursorHidden()
-	top := sbLen - s.offset // absolute index of the first visible line
-	curRow := pos.Y + s.offset
 	curX := -1
-
-	var changed []row
+	changed := []row{}
 	for y := 0; y < s.rows; y++ {
-		abs := top + y
-		var cellAt func(x int) *uv.Cell
-		if abs < sbLen {
-			cellAt = func(x int) *uv.Cell { return s.em.ScrollbackCellAt(x, abs) }
-		} else {
-			sy := abs - sbLen
-			cellAt = func(x int) *uv.Cell { return s.em.CellAt(x, sy) }
-		}
 		cx := -1
-		if y == curRow && curVisible {
+		if y == pos.Y && curVisible {
 			cx = pos.X
 		}
-		r, cur := buildRow(y, s.cols, cellAt, cx)
+		r, cur := buildRow(y, s.cols, func(x int) *uv.Cell { return s.em.CellAt(x, y) }, cx)
 		if cx >= 0 {
 			curX = cur
 		}
@@ -285,30 +300,27 @@ func (s *session) emitFrame() {
 		"id":   s.id,
 		"rows": changed,
 		"n":    s.rows,
-		"cur":  map[string]any{"x": curX, "y": curRow, "vis": curVisible && curX >= 0 && curRow < s.rows},
-		"sb":   sbLen,
-		"off":  s.offset,
+		"cur":  map[string]any{"x": curX, "y": pos.Y, "vis": curVisible && curX >= 0},
 		"alt":  s.em.IsAltScreen(),
 	}
+	if len(hist) > 0 {
+		frame["hist"] = hist
+	}
+	if reset {
+		frame["reset"] = true
+	}
+	if lost > 0 {
+		frame["lost"] = lost
+	}
 	s.mu.Unlock()
-	if changed == nil {
-		frame["rows"] = []row{}
-	}
 	s.out.emit(frame)
-}
-
-func (s *session) snapToBottom() {
-	if s.offset != 0 {
-		s.offset = 0
-		s.markDirty()
-	}
+	return len(hist)
 }
 
 func (s *session) sendKey(key string, mods []string) {
 	mod := parseMods(mods)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.snapToBottom()
 	if seq, ok := encodeKey(key, mod); ok {
 		s.em.SendText(seq)
 		return
@@ -324,7 +336,6 @@ func (s *session) sendText(text string) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.snapToBottom()
 	s.em.SendText(text)
 }
 
@@ -337,7 +348,6 @@ func (s *session) paste(text string) {
 	text = strings.ReplaceAll(text, "\n", "\r")
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.snapToBottom()
 	s.em.Paste(text)
 }
 
@@ -356,42 +366,29 @@ func (s *session) resize(cols, rows int) {
 	s.markDirty()
 }
 
-func (s *session) scroll(delta int, to *int, wheel bool) {
+// wheel turns mouse wheel movement into arrow keys while a full-screen
+// program (pager, editor) is on the alternate screen. On the main screen the
+// plugin scrolls its own copy of the history, so there is nothing to do.
+func (s *session) wheel(delta int) {
 	s.mu.Lock()
-	if s.em.IsAltScreen() {
-		// No scrollback on the alternate screen: let the wheel drive the
-		// program (pagers, editors) with arrow keys instead.
-		if wheel && delta != 0 {
-			code, n := uv.KeyUp, delta
-			if delta < 0 {
-				code, n = uv.KeyDown, -delta
-			}
-			for i := 0; i < min(n, 20); i++ {
-				s.em.SendKey(uv.KeyPressEvent{Code: code})
-			}
-		}
-		s.mu.Unlock()
+	defer s.mu.Unlock()
+	if !s.em.IsAltScreen() || delta == 0 {
 		return
 	}
-	off := s.offset + delta
-	if to != nil {
-		off = *to
+	code, n := uv.KeyUp, delta
+	if delta < 0 {
+		code, n = uv.KeyDown, -delta
 	}
-	if max := s.em.ScrollbackLen(); off > max {
-		off = max
+	for i := 0; i < min(n, 20); i++ {
+		s.em.SendKey(uv.KeyPressEvent{Code: code})
 	}
-	if off < 0 {
-		off = 0
-	}
-	s.offset = off
-	s.mu.Unlock()
-	s.markDirty()
 }
 
 // refresh forces the next frame to carry every row.
 func (s *session) refresh() {
 	s.mu.Lock()
 	s.resetSent()
+	s.histEpoch = ^uint64(0) // resend the history too (as a reset)
 	s.mu.Unlock()
 	select {
 	case <-s.closed:

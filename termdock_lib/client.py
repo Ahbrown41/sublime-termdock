@@ -3,6 +3,7 @@
 No Sublime imports here so this module can be unit tested on its own.
 """
 
+import collections
 import json
 import subprocess
 import sys
@@ -85,34 +86,68 @@ class Sidecar(object):
                 self.on_exit()
 
 
-class Screen(object):
-    """The last known contents of one session's grid."""
+class Delta(object):
+    """What one frame changed, for the painter."""
+
+    __slots__ = ("rows", "history", "trimmed", "reset")
 
     def __init__(self):
+        self.rows = []        # indexes of changed screen rows; None = all of them
+        self.history = []     # (text, runs) lines that scrolled off the screen
+        self.trimmed = 0      # oldest history lines dropped to stay in budget
+        self.reset = False    # history was replaced: redraw everything
+
+
+class Screen(object):
+    """The last known contents of one session: the live grid plus the lines
+    that have scrolled off it (the history Sublime scrolls through)."""
+
+    def __init__(self, max_history=10000):
         self.rows = []          # list of (text, runs); runs are [start, len, fg, bg, attrs]
         self.cursor = None      # (x, y) in code points / rows, or None when hidden
-        self.scrollback = 0
-        self.offset = 0
         self.alt = False
+        self.history = collections.deque()   # (text, runs), oldest first
+        self.history_base = 0   # absolute index of history[0]; only ever grows
+        self.max_history = max_history
 
     def apply(self, frame):
-        """Fold a frame event in. Returns the sorted list of rows that changed,
-        or None when the grid height changed and everything must be redrawn."""
+        """Fold a frame event in and report what changed as a Delta."""
+        delta = Delta()
+        if frame.get("reset"):
+            self.history_base += len(self.history)
+            self.history.clear()
+            delta.reset = True
+        for line in frame.get("hist") or []:
+            item = (line.get("t", ""), line.get("r") or [])
+            self.history.append(item)
+            delta.history.append(item)
+        # Trim in chunks, not line by line, so the view is not edited at both
+        # ends on every frame.
+        slack = max(64, self.max_history // 8)
+        if len(self.history) > self.max_history + slack:
+            drop = len(self.history) - self.max_history
+            for _ in range(drop):
+                self.history.popleft()
+            self.history_base += drop
+            delta.trimmed = drop
+            if drop >= len(self.history) + drop - len(delta.history):
+                # more was dropped than existed before this frame: simpler to
+                # redraw than to patch
+                delta.reset = True
+
         n = frame.get("n", len(self.rows))
         resized = n != len(self.rows)
         if n < len(self.rows):
             del self.rows[n:]
         while len(self.rows) < n:
             self.rows.append(("", []))
-        changed = []
         for row in frame.get("rows") or []:
             y = row["y"]
             if 0 <= y < n:
                 self.rows[y] = (row.get("t", ""), row.get("r") or [])
-                changed.append(y)
+                delta.rows.append(y)
+        delta.rows = None if resized else sorted(delta.rows)
         cur = frame.get("cur") or {}
         self.cursor = (cur.get("x", 0), cur.get("y", 0)) if cur.get("vis") else None
-        self.scrollback = frame.get("sb", 0)
-        self.offset = frame.get("off", 0)
         self.alt = bool(frame.get("alt"))
-        return None if resized else sorted(changed)
+        return delta

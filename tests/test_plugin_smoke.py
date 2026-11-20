@@ -64,6 +64,7 @@ class View(object):
         self.read_only = False
         self._sel = Selection()
         self._viewport = (0.0, 0.0)
+        self.phantom_sets = []
         self.commands = None
 
     def id(self):
@@ -105,17 +106,44 @@ class View(object):
     def substr(self, region):
         return self.text[region.begin():region.end()]
 
+    # Like Sublime, regions, phantoms and the selection move with edits. A
+    # point exactly at an insertion is deliberately left where it is: the
+    # plugin must not depend on which way Sublime resolves that case.
+    def _tracked(self):
+        for regions, _, _ in self.regions.values():
+            for region in regions:
+                yield region
+        for region in self._sel:
+            yield region
+        for phantoms in self.phantom_sets:
+            for phantom in phantoms.phantoms:
+                yield phantom.region
+
+    def _move(self, fn):
+        for region in self._tracked():
+            region.a, region.b = fn(region.a), fn(region.b)
+
     def insert(self, edit, point, text):
         assert not self.read_only
         self.text = self.text[:point] + text + self.text[point:]
+        self._move(lambda e: e + len(text) if e > point else e)
 
     def erase(self, edit, region):
         assert not self.read_only
-        self.text = self.text[:region.begin()] + self.text[region.end():]
+        a, b = region.begin(), region.end()
+        self.text = self.text[:a] + self.text[b:]
+        self._move(lambda e: e - (b - a) if e > b else (a if e > a else e))
 
     def replace(self, edit, region, text):
-        assert not self.read_only
-        self.text = self.text[:region.begin()] + text + self.text[region.end():]
+        self.erase(edit, region)
+        self.insert(edit, region.begin(), text)
+
+    def get_regions(self, key):
+        return [Region(r.a, r.b) for r in self.regions.get(key, ([], "", 0))[0]]
+
+    def text_to_layout(self, point):
+        row, col = self.rowcol(point)
+        return (col * 10.0, row * 20.0)
 
     def add_regions(self, key, regions, scope="", icon="", flags=0):
         self.regions[key] = (list(regions), scope, flags)
@@ -245,6 +273,7 @@ def _install_fake_sublime():
         "sidecar_path": BINARY,
         "theme": "auto",
         "close_on_exit": "success",
+        "scrollback_lines": 100,
         "confirm_close": True,
         "env": {"FROM_SETTINGS": "glob"},
         "theme_overrides": {"ansi": {"1": "#ff0000"}},
@@ -256,11 +285,12 @@ def _install_fake_sublime():
 
     class Phantom(object):
         def __init__(self, region, content, layout, on_navigate=None):
-            self.content, self.on_navigate = content, on_navigate
+            self.region, self.content, self.on_navigate = region, content, on_navigate
 
     class PhantomSet(object):
         def __init__(self, view, key=""):
             self.phantoms = []
+            view.phantom_sets.append(self)
 
         def update(self, phantoms):
             self.phantoms = list(phantoms)
@@ -310,12 +340,16 @@ class PluginSmokeTest(unittest.TestCase):
         self.pump(lambda: "$" in view.text, "prompt")
         self.pump(lambda: view.settings().get("color_scheme") ==
                   "Packages/User/TermDock/auto.hidden-color-scheme", "colour scheme")
-        # 40 blank lines of wheel padding, the tab strip line, then the grid
-        self.assertEqual(dock.header, 41)
-        self.assertEqual(view.text.split("\n")[:41], [""] * 41)
-        self.assertEqual(view.text.count("\n"), 40 + 7)
-        # the panel is scrolled so the tab strip is its first visible line
-        self.pump(lambda: view.viewport_position() == (0.0, 800.0), "home position")
+        # no history yet: the tab strip line, then the 7 screen rows
+        self.assertEqual(view.text.split("\n")[0], " ")
+        self.assertEqual(view.text.count("\n"), 7)
+
+        def strip_point():
+            return dock.phantoms.phantoms[0].region.a
+
+        def strip_row():
+            return view.rowcol(strip_point())[0]
+        self.assertEqual(strip_row(), 0)
         tabs = dock.phantoms.phantoms[0].content
         self.assertIn(">sh</a>", tabs)
 
@@ -336,17 +370,72 @@ class PluginSmokeTest(unittest.TestCase):
         # caret sits on the terminal cursor (after the prompt on the last used row)
         self.pump(lambda: len(view.sel()) == 1 and view.substr(view.line(view.sel()[0].a)).startswith("$"), "cursor")
 
-        # wheel: the panel scrolling natively by 3 lines scrolls back 3 lines
-        for ch in "seq 1 30":
+        # Output that scrolls off the screen becomes history above the tab
+        # strip, in the same buffer, so Sublime can scroll it natively.
+        for ch in "printf '\\033[32mgreen\\033[0m\\n'; seq 1 30":
             view.run_command("termdock_text", {"character": ch})
         view.run_command("termdock_key", {"key": "enter"})
         self.pump(lambda: "\n30\n" in view.text, "seq output")
-        self.assertEqual(dock.active.screen.offset, 0)
-        view.set_viewport_position((0, 800.0 - 3 * 20.0))
-        self.pump(lambda: dock.active.screen.offset == 3, "wheel scroll")
-        self.assertEqual(view.viewport_position(), (0.0, 800.0))   # snapped back
-        view.set_viewport_position((0, 800.0 + 3 * 20.0))
-        self.pump(lambda: dock.active.screen.offset == 0, "wheel scroll down")
+        lines = view.text.split("\n")
+        hist = dock.history_lines
+        self.assertGreater(hist, 25)
+        self.assertEqual(lines[hist], " ")                  # the strip line
+        self.assertEqual(strip_row(), hist)                 # phantom moved with it
+        self.assertEqual(len(lines), hist + 1 + 7)
+        self.assertEqual(len(dock.active.screen.history), hist)
+        joined = "\n".join(lines[:hist])
+        self.assertIn("red ok\n", joined)
+        self.assertIn("\n1\n2\n3\n", joined + "\n")
+        # the view follows the live screen: tab strip at the top of the panel
+        self.assertEqual(view.viewport_position(), (0.0, hist * 20.0))
+        # history keeps its colours, as regions that moved with the text
+        coloured = {}
+        for key, (regions, scope, _) in view.regions.items():
+            if key.startswith("tdh"):
+                for region in regions:
+                    coloured[view.substr(region)] = key
+        self.assertIn("red", coloured)
+        self.assertIn("green", coloured)
+        self.assertTrue(any(k.startswith("tdh") and "u:" in k for k in view.regions))  # underline kept
+
+        # the user scrolls up: new output must not pull the view back down
+        view.set_viewport_position((0, 60.0))
+        for ch in "echo more":
+            view.run_command("termdock_text", {"character": ch})
+        # ...typing jumps back to the live screen, like any terminal
+        self.assertEqual(view.viewport_position(), (0.0, dock.history_lines * 20.0))
+        view.set_viewport_position((0, 60.0))
+        dock.note_viewport()
+        self.assertFalse(dock.following)
+        dock.active.send("key", key="enter")
+        self.pump(lambda: "\nmore\n" in view.text, "output while scrolled back")
+        self.assertEqual(view.viewport_position(), (0.0, 60.0))
+        # keyboard scrolling, and coming to rest at the bottom re-attaches
+        view.run_command("termdock_scroll", {"lines": 1})
+        self.assertEqual(view.viewport_position(), (0.0, 40.0))
+        view.run_command("termdock_scroll", {"to": "bottom"})
+        self.assertTrue(dock.following)
+        view.set_viewport_position((0, dock.history_lines * 20.0 - 5.0))
+        dock.following = False
+        dock.note_viewport(); dock.note_viewport(); dock.note_viewport()
+        self.assertTrue(dock.following)
+        self.assertEqual(view.viewport_position(), (0.0, dock.history_lines * 20.0))
+
+        # full-screen programs get the wheel as arrow keys instead
+        for ch in "printf '\\033[?1049h'; cat -v":
+            view.run_command("termdock_text", {"character": ch})
+        view.run_command("termdock_key", {"key": "enter"})
+        self.pump(lambda: dock.active.screen.alt, "alt screen")
+        view.set_viewport_position((0, dock.history_lines * 20.0 - 40.0))
+        dock.note_viewport()
+        self.pump(lambda: "^[[A^[[A" in view.text, "wheel as arrows")
+        self.assertEqual(view.viewport_position(), (0.0, dock.history_lines * 20.0))
+        view.run_command("termdock_key", {"key": "c", "mods": ["ctrl"]})
+        self.pump(lambda: view.text.rstrip().endswith("$"), "prompt after cat")
+        for ch in "printf '\\033[?1049l'":
+            view.run_command("termdock_text", {"character": ch})
+        view.run_command("termdock_key", {"key": "enter"})
+        self.pump(lambda: not dock.active.screen.alt, "main screen")
 
         # cmd/ctrl+click on a path opens it relative to the shell's directory
         os.makedirs(os.path.join(_tmp, "sub"), exist_ok=True)
@@ -375,8 +464,16 @@ class PluginSmokeTest(unittest.TestCase):
         window.run_command("termdock_new", {"profile": "sh"})
         self.assertEqual(len(dock.sessions), 2)
         self.pump(lambda: "$" in view.text and "at main.go" not in view.text, "second tab")
+        self.assertEqual(dock.history_lines, 0)             # the new tab has no history
+        self.assertFalse(any(k.startswith("tdh") for k in view.regions))
         dock.on_tab_click("switch:" + first.id)
         self.assertIn("\nat main.go:12:5 ok", view.text)
+        # switching back rebuilds the first tab's history, colours included
+        self.assertEqual(dock.history_lines, len(first.screen.history))
+        self.assertIn("\n1\n2\n3\n", view.text)
+        self.assertIn("green", [view.substr(r) for k, (rs, _, _) in view.regions.items()
+                                if k.startswith("tdh") for r in rs])
+        self.assertEqual(view.text.split("\n")[strip_row()], " ")
 
         # options: project settings override the settings file; keys can be
         # handed back to Sublime; selecting copies
@@ -415,6 +512,30 @@ class PluginSmokeTest(unittest.TestCase):
 
         view.run_command("termdock_paste")
         self.pump(lambda: "pasted" in view.text, "paste")
+
+        # History is capped (scrollback_lines: 100 here): old lines are cut
+        # from the top of the buffer in chunks, and their colours with them.
+        for ch in "printf '\\033[35mfirst\\033[0m\\n'":
+            view.run_command("termdock_text", {"character": ch})
+        view.run_command("termdock_key", {"key": "enter"})
+        for burst in ("a", "b", "c"):
+            for ch in "seq 1 120; echo end-" + burst:
+                view.run_command("termdock_text", {"character": ch})
+            view.run_command("termdock_key", {"key": "enter"})
+            self.pump(lambda: "\nend-%s\n" % burst in view.text, "burst " + burst)
+        screen = dock.active.screen
+        self.assertLessEqual(dock.history_lines, 164)
+        self.assertGreaterEqual(dock.history_lines, 100)
+        self.assertEqual(dock.history_lines, len(screen.history))
+        lines = view.text.split("\n")
+        self.assertEqual(lines[:dock.history_lines], [text for text, _ in screen.history])
+        self.assertEqual(lines[dock.history_lines], " ")
+        self.assertEqual(strip_row(), dock.history_lines)
+        self.assertGreater(screen.history_base, 100)
+        self.assertNotIn("first", [view.substr(r) for k, (rs, _, _) in view.regions.items()
+                                   if k.startswith("tdh") for r in rs])
+        self.assertTrue(all(b * 256 + 256 > screen.history_base for b in dock.history_keys))
+        self.assertEqual(view.viewport_position(), (0.0, dock.history_lines * 20.0))
 
         # closing the last tab hides the panel (confirm_close is answered yes)
         window.run_command("termdock_close")

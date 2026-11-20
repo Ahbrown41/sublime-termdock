@@ -23,6 +23,7 @@ type harness struct {
 	events chan map[string]any
 	rows   map[int]map[string]any
 	last   map[string]any
+	hist   []string
 }
 
 func newHarness(t *testing.T) *harness {
@@ -69,6 +70,14 @@ func (h *harness) until(what string, pred func(ev map[string]any) bool) map[stri
 			}
 			if ev["ev"] == "frame" {
 				h.last = ev
+				if ev["reset"] == true {
+					h.hist = nil
+				}
+				if lines, ok := ev["hist"].([]any); ok {
+					for _, r := range lines {
+						h.hist = append(h.hist, r.(map[string]any)["t"].(string))
+					}
+				}
 				for _, r := range ev["rows"].([]any) {
 					m := r.(map[string]any)
 					h.rows[int(m["y"].(float64))] = m
@@ -167,17 +176,32 @@ func TestKeysScrollbackAndDump(t *testing.T) {
 	if strings.Contains(h.screen(), "line5\n") {
 		t.Fatalf("line5 should have scrolled off:\n%s", h.screen())
 	}
-	if h.last["sb"].(float64) < 30 {
-		t.Fatalf("scrollback = %v", h.last["sb"])
+	// everything that scrolled off arrived, in order, as history lines
+	joined := strings.Join(h.hist, "\n") + "\n"
+	if !strings.Contains(joined, "line0\nline1\nline2\n") || len(h.hist) < 30 {
+		t.Fatalf("history = %q", h.hist)
+	}
+	for i, line := range h.hist {
+		if i > 0 && line == h.hist[i-1] && strings.HasPrefix(line, "line") {
+			t.Fatalf("history line sent twice: %q", line)
+		}
 	}
 
-	h.send(map[string]any{"op": "scroll", "id": "1", "delta": 1000})
-	h.untilScreen("line0\n")
-	if h.last["cur"].(map[string]any)["vis"].(bool) {
-		t.Fatal("cursor should be off-screen while scrolled back")
+	// a refresh resends the whole history as a reset
+	before := len(h.hist)
+	h.send(map[string]any{"op": "refresh", "id": "1"})
+	h.until("reset frame", func(ev map[string]any) bool { return ev["ev"] == "frame" && ev["reset"] == true })
+	if len(h.hist) != before {
+		t.Fatalf("history after refresh = %d lines, want %d", len(h.hist), before)
 	}
-	zero := 0
-	h.send(map[string]any{"op": "scroll", "id": "1", "to": &zero})
+
+	// clearing the scrollback (CSI 3 J) resets the plugin's copy
+	h.send(map[string]any{"op": "text", "id": "1", "text": "printf '\\033[3J'\r"})
+	h.until("cleared", func(ev map[string]any) bool { return ev["ev"] == "frame" && ev["reset"] == true })
+	if len(h.hist) > 3 {
+		t.Fatalf("history after clear = %q", h.hist)
+	}
+	h.send(map[string]any{"op": "text", "id": "1", "text": "i=0; while [ $i -lt 40 ]; do echo line$i; i=$((i+1)); done\r"})
 	h.untilScreen("line39")
 
 	h.send(map[string]any{"op": "dump", "id": "1"})
@@ -203,9 +227,8 @@ func TestKeysScrollbackAndDump(t *testing.T) {
 	// on the alternate screen the wheel becomes arrow keys
 	h.send(map[string]any{"op": "text", "id": "1", "text": "printf '\\033[?1049h'; cat -v\r"})
 	h.until("alt screen", func(ev map[string]any) bool { return ev["ev"] == "frame" && ev["alt"] == true })
-	h.send(map[string]any{"op": "scroll", "id": "1", "delta": 2, "wheel": true})
+	h.send(map[string]any{"op": "wheel", "id": "1", "delta": 2})
 	h.untilScreen("^[[A^[[A")
-	h.send(map[string]any{"op": "scroll", "id": "1", "delta": 5}) // keyboard scroll: ignored here
 	h.send(map[string]any{"op": "key", "id": "1", "key": "c", "mods": []string{"ctrl"}})
 	h.untilScreen("^C\n$") // the tty drops input queued behind the interrupt
 	h.send(map[string]any{"op": "text", "id": "1", "text": "printf '\\033[?1049l'\r"})

@@ -6,7 +6,7 @@ A tabbed terminal dock for Sublime Text 4.
 - **Shell profiles** – bash, zsh, fish, PowerShell, cmd, Git Bash, WSL, or anything else you add (command, args, env, start directory, theme).
 - **Follows your Sublime colour scheme** – the default `auto` theme takes background, text, caret, selection and the ANSI palette from the active scheme and updates when you switch. Fixed themes (Dracula, Solarized Dark, One Light, or your own) can be set globally or per profile.
 - **Colour** – 16 / 256 / truecolor, reverse, faint, underline.
-- **Scrollback** – mouse wheel / trackpad or keys; in full-screen programs (less, vim) the wheel sends arrow keys.
+- **Smooth scrollback** – the history lives in the panel itself, so the wheel / trackpad scrolls it with Sublime's own scrolling. In full-screen programs (less, vim) the wheel sends arrow keys.
 - **Clickable output** – cmd+click (ctrl+click on Windows / Linux) opens URLs, and paths like `src/main.go:42:7` at that line, resolved against the shell's current directory.
 - **Out-of-process** – a small Go sidecar (`termdockd`) owns the PTYs, the VT emulation and the scrollback, and sends only changed rows. Sublime's plugin host just paints.
 
@@ -61,7 +61,7 @@ All shortcuts except the toggle only apply while the dock has focus. Everything 
 | Shells | `profiles`, `default_profile`, `start_directory`, `env` |
 | Tabs and lifecycle | `close_on_exit`, `confirm_close`, `hide_on_last_close`, `tab_title`, `tab_max_length`, `tab_close_button` |
 | Look | `theme`, `themes`, `theme_overrides`, `font_face`, `font_size`, `line_padding_top` / `_bottom`, `padding`, `block_caret`, `caret_style`, `bold_as_bright` |
-| Behaviour | `mouse_wheel_scroll`, `wheel_speed`, `open_links`, `copy_on_select`, `bell`, `passthrough_keys`, `scrollback_lines` |
+| Behaviour | `wheel_speed`, `open_links`, `copy_on_select`, `bell`, `passthrough_keys`, `scrollback_lines` |
 
 [`TermDock.sublime-settings`](TermDock.sublime-settings) documents each one. Changes apply as soon as you save. `passthrough_keys` hands keys back to Sublime (for example `["ctrl+p", "ctrl+b"]`) instead of sending them to the shell.
 
@@ -92,13 +92,14 @@ Sublime plugin (Python)  <-- JSON lines over stdio -->  termdockd (Go)
                                                          row diffing, ~60 fps cap
 ```
 
-The panel only ever holds the visible grid (one reserved line for the tab strip, then the rows), so the tab strip stays put and Sublime never has to manage a huge buffer. Scrollback lives in the sidecar. Protocol: [`docs/protocol.md`](docs/protocol.md).
+The panel buffer is the history, then the tab strip line, then the live screen rows. The sidecar streams lines to the plugin as they scroll off the screen, so scrolling back is ordinary Sublime scrolling over real text (selectable and searchable). The view follows the live screen until you scroll up, and re-attaches when you scroll back to the bottom or type. Protocol: [`docs/protocol.md`](docs/protocol.md).
 
 ## Known gaps
 
 - **Tested mostly against a fake.** `tests/test_plugin_smoke.py` drives the plugin against a fake of the Sublime API plus the real sidecar, which checks the plumbing but not how Sublime actually draws. It has been run for real on macOS; **Windows is untested** (it cross-compiles, ConPTY via go-pty).
 - **UI themes that tint the bottom panel** make coloured text show on boxes of the editor's background colour. Set `"theme_overrides": { "background": "<the panel colour>" }`; Sublime gives plugins no way to read it.
-- **Mouse wheel scrolling is a workaround.** Sublime has no scroll event, so the panel is allowed to scroll natively and snapped back (see `Dock.check_wheel`). If it misbehaves, set `"mouse_wheel_scroll": false`; the keys still work.
+- **The tab strip sits at the top of the live screen**, so it scrolls out of view with the screen when you scroll back through history. The tab shortcuts still work, and typing or `shift+end` brings you back.
+- **History is not re-wrapped** when the panel is resized.
 - **Bold / italic** depend on Sublime honouring `font_style` for region scopes; bold falls back to the bright colour (`bold_as_bright`). Strikethrough and blink are not drawn.
 - **No mouse reporting to programs** (clicking inside vim, htop, tmux), and OSC 8 hyperlinks are not followed; only visible URLs and paths are clickable. Paths with spaces are not recognised.
 - Terminals do not survive a Sublime restart or plugin reload.
