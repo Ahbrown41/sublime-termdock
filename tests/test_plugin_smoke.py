@@ -169,6 +169,9 @@ class Window(object):
     def focus_view(self, view):
         self.focused = view
 
+    def show_quick_panel(self, items, on_select, *args):
+        self.quick_panel = items
+
     def project_data(self):
         return {"settings": {"termdock": {"env": {"FROM_PROJECT": "proj"}}}}
 
@@ -349,6 +352,13 @@ class PluginSmokeTest(unittest.TestCase):
         window.run_command("termdock_close")
         self.assertEqual(len(dock.sessions), 1)
         self.pump(lambda: "$" in view.text and "red ok" not in view.text, "second tab shown")
+
+        # the shell picker must not lose focus to the panel (that closes it)
+        window.focused = None
+        dock.on_tab_click("menu")
+        self.pump(lambda: getattr(window, "quick_panel", None), "shell picker")
+        self.assertEqual(window.quick_panel, [["sh", "sh"]])
+        self.assertIsNone(window.focused)
 
         view.run_command("termdock_paste")
         self.pump(lambda: "pasted" in view.text, "paste")

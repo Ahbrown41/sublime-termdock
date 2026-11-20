@@ -559,7 +559,10 @@ class Dock(object):
         elif action == "new":
             self.window.run_command("termdock_new", {"profile": "default"})
         elif action == "menu":
-            self.window.run_command("termdock_new")
+            # Open the shell picker after this click is done, and leave focus
+            # alone: refocusing the panel would close the picker immediately.
+            sublime.set_timeout(lambda: self.window.run_command("termdock_new"), 0)
+            return
         self.window.focus_view(self.view)
 
     def paint(self, changed):
