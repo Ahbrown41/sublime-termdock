@@ -15,15 +15,19 @@ import shutil
 import sublime
 import sublime_plugin
 
-from .termdock_lib import styles
+import webbrowser
+
+from .termdock_lib import links, styles
 from .termdock_lib.client import Screen, Sidecar
 
 PANEL = "termdock"
 PANEL_ID = "output." + PANEL
 SETTINGS_FILE = "TermDock.sublime-settings"
 PREFS_FILE = "Preferences.sublime-settings"
-# View lines reserved above the grid for the tab strip.
-HEADER_LINES = 1
+# Blank lines kept above the tab strip when wheel scrolling is on. They give
+# the panel room to scroll natively, which is how a wheel turn is noticed.
+WHEEL_PAD_LINES = 40
+WHEEL_POLL_MS = 30
 # Extra lines of headroom so the tab strip phantom never forces a scroll.
 SLACK_LINES = 1
 POLL_MS = 250
@@ -125,7 +129,10 @@ def _dispatch(event):
         session.title = event.get("title") or ""
         dock.draw_tabs()
     elif kind == "cwd":
-        session.cwd = event.get("cwd") or ""
+        session.cwd = links.cwd_path(event.get("cwd")) or session.cwd
+        if event.get("asked") and session.pending_link:
+            target, session.pending_link = session.pending_link, None
+            dock.open_file(session, *target)
     elif kind == "bell":
         if option("bell", "status") == "status":
             sublime.status_message("TermDock: bell (%s)" % session.label())
@@ -285,6 +292,8 @@ class Session(object):
         self.unseen = False
         self.exited = False    # program ended but the tab was kept
         self.closing = False   # the user asked to close it
+        self.start_dir = ""
+        self.pending_link = None  # (path, line, col) waiting for the cwd reply
         self.screen = Screen()
 
     def label(self):
@@ -311,6 +320,12 @@ class Dock(object):
         self.size = (80, 24)
         self.theme = None
         self.region_keys = set()
+        self.wheel_ok = True
+        self.pad = 0
+        self.homed = False
+        self.wheel_acc = 0.0
+        self.stuck = 0
+        self.last_y = None
         self.view = self._make_view()
         self.phantoms = sublime.PhantomSet(self.view, "termdock_tabs")
         self.polling = False
@@ -328,7 +343,7 @@ class Dock(object):
             "line_numbers": False,
             "fold_buttons": False,
             "word_wrap": False,
-            "scroll_past_end": False,
+            "scroll_past_end": True,
             "draw_white_space": "none",
             "draw_unicode_white_space": "none",
             "draw_indent_guides": False,
@@ -362,6 +377,56 @@ class Dock(object):
                 prefs.erase(key)  # fall back to the editor's own setting
         prefs.set("block_caret", bool(option("block_caret", True)))
         prefs.set("margin", int(option("padding", 4)))
+        self.pad = WHEEL_PAD_LINES if option("mouse_wheel_scroll", True) and self.wheel_ok else 0
+
+    @property
+    def header(self):
+        """Lines above the grid: wheel padding plus the tab strip line."""
+        return self.pad + 1
+
+    def home(self):
+        """Scroll the panel so the tab strip is its first visible line."""
+        if self.pad:
+            self.view.set_viewport_position((0, self.pad * self.view.line_height()), False)
+        self.homed = True
+        self.wheel_acc = 0.0
+
+    def check_wheel(self):
+        """Turn native scrolling of the panel into terminal scrollback.
+
+        Sublime has no scroll event, so the panel is given room to scroll,
+        watched, and snapped back; the distance moved becomes lines.
+        """
+        if not self.pad or not self.visible():
+            return
+        line = self.view.line_height()
+        if line <= 0:
+            return
+        target = self.pad * line
+        x, y = self.view.viewport_position()
+        dy = y - target
+        if abs(dy) < 0.5 and abs(x) < 0.5:
+            self.stuck = 0
+            return
+        # If the panel is exactly where it was before the last snap-back,
+        # the snap-back is not taking effect; stop rather than scroll forever.
+        self.stuck = self.stuck + 1 if y == self.last_y else 0
+        self.last_y = y
+        if self.stuck >= 4:
+            print("TermDock: mouse wheel scrolling disabled (panel will not hold its position)")
+            self.wheel_ok = False
+            self.refresh_theme()
+            return
+        self.view.set_viewport_position((0, target), False)
+        if not self.homed or abs(dy) > target * 0.9:
+            self.homed = True
+            self.wheel_acc = 0.0
+            return
+        self.wheel_acc += -dy / line * float(option("wheel_speed", 1.0))
+        lines = int(self.wheel_acc)
+        if lines and self.active:
+            self.wheel_acc -= lines
+            self.active.send("scroll", delta=lines, wheel=True)
 
     def visible(self):
         return self.window.active_panel() == PANEL_ID
@@ -371,8 +436,10 @@ class Dock(object):
         if focus:
             self.window.focus_view(self.view)
         self._start_polling()
+        self.homed = False
         # The panel has no size until it is laid out; measure once it is.
         sublime.set_timeout(self.check_size, 50)
+        sublime.set_timeout(self.home, 50)
 
     def hide(self):
         self.window.run_command("hide_panel", {"panel": PANEL_ID})
@@ -386,7 +453,7 @@ class Dock(object):
         if width <= 0 or height <= 0 or em <= 0 or line <= 0:
             return self.size
         cols = max(20, int(width / em) - 1)
-        rows = max(3, int(height / line) - HEADER_LINES - SLACK_LINES)
+        rows = max(3, int(height / line) - 1 - SLACK_LINES)
         return (cols, rows)
 
     def check_size(self):
@@ -403,12 +470,20 @@ class Dock(object):
             return
         self.polling = True
 
+        state = {"n": 0}
+
         def tick():
             if not self.sessions or _docks.get(self.window.id()) is not self:
                 self.polling = False
                 return
-            self.check_size()
-            sublime.set_timeout(tick, POLL_MS)
+            # Fast ticks watch the wheel; the size check runs at POLL_MS.
+            interval = WHEEL_POLL_MS if self.pad else POLL_MS
+            state["n"] += 1
+            if state["n"] * interval >= POLL_MS:
+                state["n"] = 0
+                self.check_size()
+            self.check_wheel()
+            sublime.set_timeout(tick, interval)
 
         sublime.set_timeout(tick, POLL_MS)
 
@@ -427,6 +502,7 @@ class Dock(object):
         env = dict(option("env", {}, self.window) or {})
         env.update(profile.get("env") or {})
         env = {k: sublime.expand_variables(str(v), variables) for k, v in env.items()}
+        session.start_dir = session.cwd = os.path.expanduser(cwd)
         _sessions[session.id] = session
         self.sessions.append(session)
         proc.send(
@@ -545,8 +621,10 @@ class Dock(object):
             ".new { padding: 1px 6px; }"
             "</style>%s</body>" % "".join(parts)
         )
+        self._apply([])  # make sure the tab strip's line exists
+        at = self.view.text_point(self.pad, 0)
         self.phantoms.update([
-            sublime.Phantom(sublime.Region(0, 0), body, sublime.LAYOUT_INLINE, self.on_tab_click)
+            sublime.Phantom(sublime.Region(at, at), body, sublime.LAYOUT_INLINE, self.on_tab_click)
         ])
 
     def on_tab_click(self, href):
@@ -573,9 +651,28 @@ class Dock(object):
             rows = [[y, text] for y, (text, _) in enumerate(screen.rows)]
         else:
             rows = [[y, screen.rows[y][0]] for y in changed if y < len(screen.rows)]
-        self.view.run_command("termdock_apply", {"rows": rows, "n": len(screen.rows)})
+        self._apply(rows)
         self._paint_styles(screen)
         self.place_cursor()
+
+    def _apply(self, rows):
+        screen = self.active.screen if self.active else Screen()
+        header = self.header
+        rebuilt = self.view.settings().get("termdock_header") != header
+        self.view.run_command("termdock_apply", {"rows": rows, "n": len(screen.rows), "header": header})
+        if rebuilt:
+            self.homed = False
+            sublime.set_timeout(self.home, 0)
+
+    def open_file(self, session, path, line, col):
+        """Open a file named in terminal output, relative to the shell's
+        directory, where the terminal started, or the project folders."""
+        bases = [session.cwd, session.start_dir] + list(self.window.folders())
+        found = links.resolve(path, bases)
+        if not found:
+            sublime.status_message("TermDock: no file %s" % path)
+            return
+        self.window.open_file("%s:%d:%d" % (found, line, col), sublime.ENCODED_POSITION)
 
     def _paint_styles(self, screen):
         view, theme = self.view, self.theme
@@ -587,7 +684,7 @@ class Dock(object):
         for y, (_, runs) in enumerate(screen.rows):
             if not runs:
                 continue
-            base = view.text_point(y + HEADER_LINES, 0)
+            base = view.text_point(y + self.header, 0)
             for start, length, fg, bg, attrs in runs:
                 key = (fg, bg, attrs)
                 if key not in cache:
@@ -628,7 +725,7 @@ class Dock(object):
         selection.clear()
         cursor = self.active.screen.cursor if self.active else None
         if cursor is not None:
-            point = self.view.text_point(cursor[1] + HEADER_LINES, 0) + cursor[0]
+            point = self.view.text_point(cursor[1] + self.header, 0) + cursor[0]
             selection.add(sublime.Region(point, point))
 
     def show_dump(self, session, text):
@@ -660,11 +757,15 @@ def _active_session(view):
 class TermdockApplyCommand(sublime_plugin.TextCommand):
     """Internal: write changed rows into the panel."""
 
-    def run(self, edit, rows, n):
+    def run(self, edit, rows, n, header=1):
         view = self.view
         view.set_read_only(False)
         try:
-            want = n + HEADER_LINES
+            if view.settings().get("termdock_header") != header:
+                # layout changed (wheel padding on/off): start from scratch
+                view.erase(edit, sublime.Region(0, view.size()))
+                view.settings().set("termdock_header", header)
+            want = n + header
             have = view.rowcol(view.size())[0] + 1
             if have < want:
                 view.insert(edit, view.size(), "\n" * (want - have))
@@ -672,7 +773,7 @@ class TermdockApplyCommand(sublime_plugin.TextCommand):
                 end = view.line(view.text_point(want - 1, 0)).end()
                 view.erase(edit, sublime.Region(end, view.size()))
             for y, text in rows:
-                line = view.line(view.text_point(y + HEADER_LINES, 0))
+                line = view.line(view.text_point(y + header, 0))
                 if view.substr(line) != text:
                     view.replace(edit, line, text)
         finally:
@@ -817,6 +918,34 @@ class TermdockSendSelectionCommand(sublime_plugin.TextCommand):
             dock.active.send("key", key="enter")
 
 
+class TermdockNoopCommand(sublime_plugin.TextCommand):
+    """Internal: swallows a click that was handled as a link."""
+
+    def run(self, edit):
+        pass
+
+
+def _open_at(view, event):
+    """Open the URL or file under a click. Returns True if there was one."""
+    session = _active_session(view)
+    if session is None:
+        return False
+    point = view.window_to_text((event["x"], event["y"]))
+    line = view.line(point)
+    target = links.target_at(view.substr(line), point - line.begin())
+    if target is None:
+        return False
+    if target[0] == "url":
+        webbrowser.open(target[1])
+        return True
+    # Ask the sidecar where the shell is now, then resolve the path there.
+    session.pending_link = target[1:]
+    if not session.send("cwd"):
+        session.pending_link = None
+        session.dock.open_file(session, *target[1:])
+    return True
+
+
 def _save_option(key, value):
     settings().set(key, value)
     sublime.save_settings(SETTINGS_FILE)
@@ -876,6 +1005,18 @@ class TermdockListener(sublime_plugin.EventListener):
         # "passthrough_keys" can hand individual keys back to Sublime.
         if key == "termdock.sends":
             return operand not in (option("passthrough_keys", []) or [])
+        return None
+
+    def on_text_command(self, view, name, args):
+        # cmd+click (ctrl+click on Windows/Linux) arrives as an additive
+        # drag_select; in the terminal it opens the link or file under it.
+        if name != "drag_select" or not args or not args.get("additive"):
+            return None
+        if not view.settings().get("termdock_view") or not option("open_links", True):
+            return None
+        event = args.get("event")
+        if event and _open_at(view, event):
+            return ("termdock_noop", {})
         return None
 
     def on_selection_modified_async(self, view):

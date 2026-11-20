@@ -1,0 +1,13 @@
+# Patched dependencies
+
+Copies of two upstream modules (MIT, see each LICENSE) with small performance
+patches for bulk terminal output. `go.mod` points at them with `replace`.
+
+| Module | Upstream version | Patch |
+|---|---|---|
+| `github.com/charmbracelet/ultraviolet` | v0.0.0-20260303162955-0b88c25f3fff | `Buffer.DeleteLineArea`: rotate line slices for full-width scrolls instead of copying every cell |
+| `github.com/charmbracelet/x/vt` | v0.1.0 | `Scrollback.Push`: trim the scrollback in bulk instead of on every line; cheap inline test for trailing blank cells |
+
+Search for "TermDock patch" to find the changes. Tests, docs and examples were
+left out of the copies. Drop this folder and the `replace` lines if upstream
+fixes these.

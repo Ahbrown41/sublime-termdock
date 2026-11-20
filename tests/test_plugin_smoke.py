@@ -16,7 +16,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BINARY = os.path.join(ROOT, "bin", "termdockd")
 
 _timeouts = queue.Queue()
-_tmp = tempfile.mkdtemp()
+_tmp = os.path.realpath(tempfile.mkdtemp())
 
 
 class Region(object):
@@ -63,6 +63,7 @@ class View(object):
         self.regions = {}
         self.read_only = False
         self._sel = Selection()
+        self._viewport = (0.0, 0.0)
         self.commands = None
 
     def id(self):
@@ -122,6 +123,15 @@ class View(object):
     def erase_regions(self, key):
         self.regions.pop(key, None)
 
+    def viewport_position(self):
+        return self._viewport
+
+    def set_viewport_position(self, pos, animate=True):
+        self._viewport = (float(pos[0]), float(pos[1]))
+
+    def window_to_text(self, xy):
+        return xy[0]   # the test passes a text point as "x"
+
     def viewport_extent(self):
         return (410.0, 180.0)   # 40 columns (after margin), 7 grid rows
 
@@ -169,6 +179,12 @@ class Window(object):
     def focus_view(self, view):
         self.focused = view
 
+    def folders(self):
+        return [_tmp]
+
+    def open_file(self, name, flags=0):
+        self.opened = name
+
     def show_quick_panel(self, items, on_select, *args):
         self.quick_panel = items
 
@@ -197,6 +213,7 @@ def _install_fake_sublime():
     sublime = types.ModuleType("sublime")
     sublime.Region = Region
     sublime.LAYOUT_INLINE = 0
+    sublime.ENCODED_POSITION = 1
     sublime.DRAW_NO_OUTLINE, sublime.DRAW_NO_FILL, sublime.DRAW_SOLID_UNDERLINE = 256, 32, 512
     sublime.platform = lambda: "linux"
     sublime.arch = lambda: "x64"
@@ -293,9 +310,12 @@ class PluginSmokeTest(unittest.TestCase):
         self.pump(lambda: "$" in view.text, "prompt")
         self.pump(lambda: view.settings().get("color_scheme") ==
                   "Packages/User/TermDock/auto.hidden-color-scheme", "colour scheme")
-        # line 0 is reserved for the tab strip; the grid follows
-        self.assertEqual(view.text.split("\n")[0], "")
-        self.assertEqual(view.text.count("\n"), 7)
+        # 40 blank lines of wheel padding, the tab strip line, then the grid
+        self.assertEqual(dock.header, 41)
+        self.assertEqual(view.text.split("\n")[:41], [""] * 41)
+        self.assertEqual(view.text.count("\n"), 40 + 7)
+        # the panel is scrolled so the tab strip is its first visible line
+        self.pump(lambda: view.viewport_position() == (0.0, 800.0), "home position")
         tabs = dock.phantoms.phantoms[0].content
         self.assertIn(">sh</a>", tabs)
 
@@ -316,14 +336,47 @@ class PluginSmokeTest(unittest.TestCase):
         # caret sits on the terminal cursor (after the prompt on the last used row)
         self.pump(lambda: len(view.sel()) == 1 and view.substr(view.line(view.sel()[0].a)).startswith("$"), "cursor")
 
+        # wheel: the panel scrolling natively by 3 lines scrolls back 3 lines
+        for ch in "seq 1 30":
+            view.run_command("termdock_text", {"character": ch})
+        view.run_command("termdock_key", {"key": "enter"})
+        self.pump(lambda: "\n30\n" in view.text, "seq output")
+        self.assertEqual(dock.active.screen.offset, 0)
+        view.set_viewport_position((0, 800.0 - 3 * 20.0))
+        self.pump(lambda: dock.active.screen.offset == 3, "wheel scroll")
+        self.assertEqual(view.viewport_position(), (0.0, 800.0))   # snapped back
+        view.set_viewport_position((0, 800.0 + 3 * 20.0))
+        self.pump(lambda: dock.active.screen.offset == 0, "wheel scroll down")
+
+        # cmd/ctrl+click on a path opens it relative to the shell's directory
+        os.makedirs(os.path.join(_tmp, "sub"), exist_ok=True)
+        with open(os.path.join(_tmp, "sub", "main.go"), "w") as handle:
+            handle.write("package main\n")
+        for ch in "cd sub; echo at main.go:12:5 ok":
+            view.run_command("termdock_text", {"character": ch})
+        view.run_command("termdock_key", {"key": "enter"})
+        self.pump(lambda: "\nat main.go:12:5 ok" in view.text, "path output")
+        point = view.text.index("\nat main.go:12:5 ok") + 6
+        listener = td.TermdockListener()
+        click = {"event": {"x": point, "y": 0}, "additive": True}
+        self.assertEqual(listener.on_text_command(view, "drag_select", click), ("termdock_noop", {}))
+        self.pump(lambda: getattr(window, "opened", None), "file opened")
+        self.assertEqual(window.opened, os.path.join(os.path.realpath(_tmp), "sub", "main.go") + ":12:5")
+        # a plain click, or a click on nothing, is left to Sublime
+        self.assertIsNone(listener.on_text_command(view, "drag_select", {"event": {"x": point, "y": 0}}))
+        blank = {"event": {"x": view.text.index("\nat main.go") + 3, "y": 0}, "additive": True}
+        self.assertIsNone(listener.on_text_command(view, "drag_select", blank))
+        for ch in "cd ..":
+            view.run_command("termdock_text", {"character": ch})
+        view.run_command("termdock_key", {"key": "enter"})
+
         # second tab, then switch back by clicking the first
         first = dock.active
         window.run_command("termdock_new", {"profile": "sh"})
         self.assertEqual(len(dock.sessions), 2)
-        self.pump(lambda: "$" in view.text and "red ok" not in view.text, "second tab")
+        self.pump(lambda: "$" in view.text and "at main.go" not in view.text, "second tab")
         dock.on_tab_click("switch:" + first.id)
-        self.assertIn("\nred ok", view.text)
-        self.assertTrue(any(k.startswith("td:") for k in view.regions))
+        self.assertIn("\nat main.go:12:5 ok", view.text)
 
         # options: project settings override the settings file; keys can be
         # handed back to Sublime; selecting copies
@@ -335,11 +388,11 @@ class PluginSmokeTest(unittest.TestCase):
         self.assertFalse(listener.on_query_context(view, "termdock.sends", 0, "ctrl+p", False))
         self.assertTrue(listener.on_query_context(view, "termdock.sends", 0, "ctrl+c", False))
         self.assertIsNone(listener.on_query_context(view, "other", 0, "x", False))
-        start = view.text.index("red ok")
+        start = view.text.index("\nat main.go") + 4
         view.sel().clear()
-        view.sel().add(Region(start, start + 3))
+        view.sel().add(Region(start, start + 4))
         listener.on_selection_modified_async(view)
-        self.assertEqual(sys.modules["sublime"].clipboard, ["red"])
+        self.assertEqual(sys.modules["sublime"].clipboard, ["main"])
         view.sel().clear()
 
         # a failing program keeps its tab (close_on_exit: "success")
@@ -351,7 +404,7 @@ class PluginSmokeTest(unittest.TestCase):
         self.assertEqual(len(dock.sessions), 2)
         window.run_command("termdock_close")
         self.assertEqual(len(dock.sessions), 1)
-        self.pump(lambda: "$" in view.text and "red ok" not in view.text, "second tab shown")
+        self.pump(lambda: "$" in view.text and "at main.go" not in view.text, "second tab shown")
 
         # the shell picker must not lose focus to the panel (that closes it)
         window.focused = None

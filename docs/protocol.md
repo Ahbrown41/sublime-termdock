@@ -13,7 +13,8 @@ Every request has `op` and a session `id` chosen by the plugin.
 | `key` | `key`, `mods` (`ctrl`/`alt`/`shift`) | send a named key (`enter`, `up`, `f5`, …) or a single character with modifiers; encoded for the terminal's current modes |
 | `paste` | `text` | paste, bracketed when the program asked for it |
 | `resize` | `cols`, `rows` | resize the PTY and grid; the next frame carries every row |
-| `scroll` | `delta` (lines, + is back) or `to` (absolute offset, 0 = live) | move the viewport through the scrollback |
+| `scroll` | `delta` (lines, + is back) or `to` (absolute offset, 0 = live), `wheel` | move the viewport through the scrollback. On the alternate screen there is none: with `wheel` true the lines become up/down arrow keys, otherwise it is ignored |
+| `cwd` | | reply with a `cwd` event (`asked: true`) giving the program's working directory (Linux, macOS; empty elsewhere) |
 | `refresh` | | make the next frame carry every row |
 | `dump` | | reply with a `dump` event holding scrollback + screen as plain text |
 | `kill` | | kill the program |
@@ -27,7 +28,7 @@ Any input (`text`, `key`, `paste`) snaps the viewport back to the live screen.
 | `hello` | `version` | sent once at start |
 | `frame` | see below | rows that changed since the last frame |
 | `title` | `title` | the program set the window title |
-| `cwd` | `cwd` | the shell reported its directory (OSC 7) |
+| `cwd` | `cwd`, `asked` | the shell reported its directory (OSC 7, a `file://` URL), or the reply to a `cwd` request (a path, `asked: true`) |
 | `bell` | | BEL |
 | `dump` | `text` | reply to `dump` |
 | `exit` | `code` | the program ended; the session is gone |

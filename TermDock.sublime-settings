@@ -119,6 +119,17 @@
 	// Copy to the clipboard as soon as text is selected in the terminal.
 	"copy_on_select": false,
 
+	// Scroll the scrollback with the mouse wheel / trackpad. In full-screen
+	// programs (less, vim, htop) the wheel sends arrow keys instead.
+	"mouse_wheel_scroll": true,
+
+	// Wheel sensitivity: 2.0 scrolls twice as far, 0.5 half as far.
+	"wheel_speed": 1.0,
+
+	// cmd+click (ctrl+click on Windows / Linux) opens the URL or file under
+	// the pointer. Paths like src/main.go:42:7 open at that line and column.
+	"open_links": true,
+
 	// What a terminal bell does: "status" (message in the status bar) or "none".
 	"bell": "status",
 

@@ -6,6 +6,8 @@ A tabbed terminal dock for Sublime Text 4.
 - **Shell profiles** – bash, zsh, fish, PowerShell, cmd, Git Bash, WSL, or anything else you add (command, args, env, start directory, theme).
 - **Follows your Sublime colour scheme** – the default `auto` theme takes background, text, caret, selection and the ANSI palette from the active scheme and updates when you switch. Fixed themes (Dracula, Solarized Dark, One Light, or your own) can be set globally or per profile.
 - **Colour** – 16 / 256 / truecolor, reverse, faint, underline.
+- **Scrollback** – mouse wheel / trackpad or keys; in full-screen programs (less, vim) the wheel sends arrow keys.
+- **Clickable output** – cmd+click (ctrl+click on Windows / Linux) opens URLs, and paths like `src/main.go:42:7` at that line, resolved against the shell's current directory.
 - **Out-of-process** – a small Go sidecar (`termdockd`) owns the PTYs, the VT emulation and the scrollback, and sends only changed rows. Sublime's plugin host just paints.
 
 > Status: early. The sidecar and the plugin plumbing are covered by automated tests; the plugin has **not yet been run inside Sublime Text** (see [Known gaps](#known-gaps)).
@@ -44,6 +46,7 @@ The plugin looks for `bin/termdockd-<os>-<arch>`, then `bin/termdockd`, then `te
 | Scroll back a page | `shift+pageup` / `shift+pagedown` | same |
 | Scroll back a few lines | `ctrl+shift+up` / `ctrl+shift+down` | `cmd+up` / `cmd+down` |
 | Top / bottom of scrollback | `shift+home` / `shift+end` | same |
+| Open URL / file under pointer | `ctrl+click` | `cmd+click` |
 | Copy | `ctrl+shift+c` (or `ctrl+c` with a selection) | `cmd+c` |
 | Paste | `ctrl+shift+v`, `shift+insert` (`ctrl+v` on Windows) | `cmd+v` |
 
@@ -58,7 +61,7 @@ All shortcuts except the toggle only apply while the dock has focus. Everything 
 | Shells | `profiles`, `default_profile`, `start_directory`, `env` |
 | Tabs and lifecycle | `close_on_exit`, `confirm_close`, `hide_on_last_close`, `tab_title`, `tab_max_length`, `tab_close_button` |
 | Look | `theme`, `themes`, `theme_overrides`, `font_face`, `font_size`, `line_padding_top` / `_bottom`, `padding`, `block_caret`, `caret_style`, `bold_as_bright` |
-| Behaviour | `copy_on_select`, `bell`, `passthrough_keys`, `scrollback_lines` |
+| Behaviour | `mouse_wheel_scroll`, `wheel_speed`, `open_links`, `copy_on_select`, `bell`, `passthrough_keys`, `scrollback_lines` |
 
 [`TermDock.sublime-settings`](TermDock.sublime-settings) documents each one. Changes apply as soon as you save. `passthrough_keys` hands keys back to Sublime (for example `["ctrl+p", "ctrl+b"]`) instead of sending them to the shell.
 
@@ -93,12 +96,11 @@ The panel only ever holds the visible grid (one reserved line for the tab strip,
 
 ## Known gaps
 
-- **Not yet run in a real Sublime Text.** `tests/test_plugin_smoke.py` drives the plugin against a fake of the Sublime API plus the real sidecar, which checks the plumbing but not how Sublime actually draws. Expect a round of fixes on first run – most likely candidates: tab strip height/position, panel sizing, and key bindings that clash with other packages.
-- **Windows is untested.** It cross-compiles (ConPTY via go-pty) but has not been run.
-- **Bulk output is slower than it should be** – about 25k lines/s (`seq 1 300000` ≈ 12 s). The cost is in the emulator library's scroll path (`BenchmarkEmulatorLines` in `sidecar/`). The editor stays responsive meanwhile, but this is the top performance item.
-- **Mouse wheel does not scroll the scrollback** (use the keys above). Sublime mouse bindings are global, so this needs care.
+- **Tested mostly against a fake.** `tests/test_plugin_smoke.py` drives the plugin against a fake of the Sublime API plus the real sidecar, which checks the plumbing but not how Sublime actually draws. It has been run for real on macOS; **Windows is untested** (it cross-compiles, ConPTY via go-pty).
+- **UI themes that tint the bottom panel** make coloured text show on boxes of the editor's background colour. Set `"theme_overrides": { "background": "<the panel colour>" }`; Sublime gives plugins no way to read it.
+- **Mouse wheel scrolling is a workaround.** Sublime has no scroll event, so the panel is allowed to scroll natively and snapped back (see `Dock.check_wheel`). If it misbehaves, set `"mouse_wheel_scroll": false`; the keys still work.
 - **Bold / italic** depend on Sublime honouring `font_style` for region scopes; bold falls back to the bright colour (`bold_as_bright`). Strikethrough and blink are not drawn.
-- No mouse reporting to programs, no clickable links or `file:line` yet.
+- **No mouse reporting to programs** (clicking inside vim, htop, tmux), and OSC 8 hyperlinks are not followed; only visible URLs and paths are clickable. Paths with spaces are not recognised.
 - Terminals do not survive a Sublime restart or plugin reload.
 
 ## Development
@@ -108,3 +110,5 @@ make test
 ```
 
 runs `go vet`, the sidecar tests under the race detector, and the Python tests. `make keymaps` regenerates the keymap files from `tools/gen_keymaps.py`.
+
+Bulk output throughput is tracked by `BenchmarkEmulatorLines` in `sidecar/`. Two upstream modules are carried with small performance patches under [`sidecar/third_party`](sidecar/third_party/README.md).

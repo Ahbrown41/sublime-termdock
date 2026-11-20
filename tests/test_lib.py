@@ -11,7 +11,7 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from termdock_lib import styles  # noqa: E402
+from termdock_lib import links, styles  # noqa: E402
 from termdock_lib.client import Screen, Sidecar  # noqa: E402
 
 
@@ -91,6 +91,37 @@ class StylesTest(unittest.TestCase):
         styles.apply_overrides(p, {"ansi": [None, None, "#00ff00"]})
         self.assertEqual((p.ansi[1], p.ansi[2]), ((255, 0, 0), (0, 255, 0)))
         styles.apply_overrides(p, None)
+
+
+class LinksTest(unittest.TestCase):
+    def test_target_at(self):
+        line = 'see https://example.com/a?b=1). then ./src/main.go:42:7: error, and plain.txt'
+        self.assertEqual(links.target_at(line, 6), ("url", "https://example.com/a?b=1"))
+        self.assertEqual(links.target_at(line, line.index("main.go")), ("file", "./src/main.go", 42, 7))
+        self.assertEqual(links.target_at(line, line.index("42")), ("file", "./src/main.go", 42, 7))
+        self.assertEqual(links.target_at(line, line.index("plain")), ("file", "plain.txt", 0, 0))
+        self.assertEqual(links.target_at(line, line.index("error")), ("file", "error", 0, 0))
+        self.assertIsNone(links.target_at(line, 3))                    # the space after "see"
+        self.assertIsNone(links.target_at("a -- b", 2))
+        self.assertIsNone(links.target_at("", 0))
+        frame = '  File "app/run.py", line 12, in main'
+        self.assertEqual(links.target_at(frame, 10), ("file", "app/run.py", 12, 0))
+        self.assertEqual(links.target_at(frame, frame.index("12")), ("file", "app/run.py", 12, 0))
+        self.assertEqual(links.target_at("~/notes.md:3", 4), ("file", "~/notes.md", 3, 0))
+        self.assertEqual(links.target_at("end of sentence file.py.", 18), ("file", "file.py", 0, 0))
+        # long junk must not hang the path matcher
+        self.assertIsNotNone(links.target_at("a/" * 5000 + "!", 10))
+
+    def test_cwd_and_resolve(self):
+        self.assertEqual(links.cwd_path("file://host/Users/me/My%20Code"), "/Users/me/My Code")
+        self.assertEqual(links.cwd_path("/tmp/x"), "/tmp/x")
+        self.assertEqual(links.cwd_path(None), "")
+        here = os.path.dirname(os.path.abspath(__file__))
+        name = os.path.basename(__file__)
+        self.assertEqual(links.resolve(name, ["", "/nonexistent", here]), os.path.join(here, name))
+        self.assertEqual(links.resolve(os.path.join(here, name), []), os.path.join(here, name))
+        self.assertIsNone(links.resolve("nope.txt", [here]))
+        self.assertIsNone(links.resolve(here, []))   # a directory is not a file
 
 
 class ScreenTest(unittest.TestCase):

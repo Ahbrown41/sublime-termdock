@@ -28,6 +28,9 @@ type request struct {
 	Text  string            `json:"text,omitempty"`
 	Delta int               `json:"delta,omitempty"`
 	To    *int              `json:"to,omitempty"`
+	// Wheel marks a scroll that came from the mouse wheel: on the alternate
+	// screen (less, vim, ...) it is turned into arrow keys.
+	Wheel bool `json:"wheel,omitempty"`
 	// Scrollback is the maximum number of scrollback lines to keep.
 	Scrollback int `json:"scrollback,omitempty"`
 }
@@ -109,7 +112,9 @@ func (s *server) handle(req request) {
 	case "resize":
 		sess.resize(req.Cols, req.Rows)
 	case "scroll":
-		sess.scroll(req.Delta, req.To)
+		sess.scroll(req.Delta, req.To, req.Wheel)
+	case "cwd":
+		s.out.emit(map[string]any{"ev": "cwd", "id": req.ID, "cwd": sess.cwd(), "asked": true})
 	case "refresh":
 		sess.refresh()
 	case "dump":

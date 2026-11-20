@@ -2,9 +2,12 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -353,9 +356,20 @@ func (s *session) resize(cols, rows int) {
 	s.markDirty()
 }
 
-func (s *session) scroll(delta int, to *int) {
+func (s *session) scroll(delta int, to *int, wheel bool) {
 	s.mu.Lock()
 	if s.em.IsAltScreen() {
+		// No scrollback on the alternate screen: let the wheel drive the
+		// program (pagers, editors) with arrow keys instead.
+		if wheel && delta != 0 {
+			code, n := uv.KeyUp, delta
+			if delta < 0 {
+				code, n = uv.KeyDown, -delta
+			}
+			for i := 0; i < min(n, 20); i++ {
+				s.em.SendKey(uv.KeyPressEvent{Code: code})
+			}
+		}
 		s.mu.Unlock()
 		return
 	}
@@ -403,6 +417,32 @@ func (s *session) dump() string {
 		lines = lines[:len(lines)-1]
 	}
 	return strings.Join(lines, "\n") + "\n"
+}
+
+// cwd returns the working directory of the program on the PTY, or "" when
+// the platform gives no cheap way to ask.
+func (s *session) cwd() string {
+	if s.cmd.Process == nil {
+		return ""
+	}
+	pid := s.cmd.Process.Pid
+	switch runtime.GOOS {
+	case "linux":
+		dir, err := os.Readlink(fmt.Sprintf("/proc/%d/cwd", pid))
+		if err == nil {
+			return dir
+		}
+	case "darwin":
+		out, err := exec.Command("lsof", "-a", "-d", "cwd", "-p", strconv.Itoa(pid), "-Fn").Output()
+		if err == nil {
+			for _, line := range strings.Split(string(out), "\n") {
+				if strings.HasPrefix(line, "n/") {
+					return line[1:]
+				}
+			}
+		}
+	}
+	return ""
 }
 
 func (s *session) kill() {

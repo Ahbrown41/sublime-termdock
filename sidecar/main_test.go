@@ -187,6 +187,30 @@ func TestKeysScrollbackAndDump(t *testing.T) {
 		t.Fatalf("dump = %q", text)
 	}
 
+	// the shell's working directory can be asked for
+	if runtime.GOOS == "linux" {
+		h.send(map[string]any{"op": "text", "id": "1", "text": "cd /tmp\r"})
+		h.until("cwd", func(ev map[string]any) bool {
+			if ev["ev"] != "cwd" {
+				h.send(map[string]any{"op": "cwd", "id": "1"})
+				time.Sleep(20 * time.Millisecond)
+				return false
+			}
+			return ev["cwd"] == "/tmp"
+		})
+	}
+
+	// on the alternate screen the wheel becomes arrow keys
+	h.send(map[string]any{"op": "text", "id": "1", "text": "printf '\\033[?1049h'; cat -v\r"})
+	h.until("alt screen", func(ev map[string]any) bool { return ev["ev"] == "frame" && ev["alt"] == true })
+	h.send(map[string]any{"op": "scroll", "id": "1", "delta": 2, "wheel": true})
+	h.untilScreen("^[[A^[[A")
+	h.send(map[string]any{"op": "scroll", "id": "1", "delta": 5}) // keyboard scroll: ignored here
+	h.send(map[string]any{"op": "key", "id": "1", "key": "c", "mods": []string{"ctrl"}})
+	h.untilScreen("^C\n$") // the tty drops input queued behind the interrupt
+	h.send(map[string]any{"op": "text", "id": "1", "text": "printf '\\033[?1049l'\r"})
+	h.until("main screen", func(ev map[string]any) bool { return ev["ev"] == "frame" && ev["alt"] == false })
+
 	// resize triggers a full repaint at the new size
 	h.rows = map[int]map[string]any{}
 	h.send(map[string]any{"op": "resize", "id": "1", "cols": 40, "rows": 5})
