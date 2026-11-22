@@ -13,7 +13,8 @@ Every request has `op` and a session `id` chosen by the plugin.
 | `key` | `key`, `mods` (`ctrl`/`alt`/`shift`) | send a named key (`enter`, `up`, `f5`, …) or a single character with modifiers; encoded for the terminal's current modes |
 | `paste` | `text` | paste, bracketed when the program asked for it |
 | `resize` | `cols`, `rows` | resize the PTY and grid; the next frame carries every row |
-| `wheel` | `delta` (lines, + is up) | on the alternate screen, send that many up/down arrow keys; ignored on the main screen, where the plugin scrolls its own copy of the history |
+| `wheel` | `delta` (lines, + is up) | on the alternate screen, send that many wheel events (when the program asked for the mouse, at the last clicked cell, else the middle of the screen) or up/down arrow keys; ignored on the main screen, where the plugin scrolls its own copy of the history |
+| `mouse` | `x`, `y` (screen cell, 0-based), `button` (`left`/`middle`/`right`), `mods` | send a click (press, then release) when the program asked for mouse events; ignored otherwise. Positions are clamped onto the screen |
 | `cwd` | | reply with a `cwd` event (`asked: true`) giving the program's working directory (Linux, macOS; empty elsewhere) |
 | `refresh` | | make the next frame carry every row and the whole history (as a `reset`) |
 | `dump` | | reply with a `dump` event holding scrollback + screen as plain text |
@@ -46,10 +47,11 @@ Every request has `op` and a session `id` chosen by the plugin.
 - `hist` – lines that scrolled off the top of the screen since the last frame, oldest first (same shape as `rows`; `y` is unused). The plugin appends them to its copy of the history. Each line is sent once.
 - `reset` – true when the plugin must drop its history first: the program cleared the scrollback, or a `refresh` was asked for. `hist` then holds the whole history.
 - `lost` – history lines that came and went between two frames during a flood, and were never sent.
-- `rows` – only the screen rows that changed. `t` is the row text, trailing blanks trimmed. `r` is the styled runs: `[start, length, fg, bg, attrs]`, with `start`/`length` in **code points of `t`** (a wide character is one code point), not screen columns.
+- `rows` – only the screen rows that changed. `t` is the row text, trailing blanks trimmed. `r` is the styled runs: `[start, length, fg, bg, attrs]`, with `start`/`length` in **code points of `t`** (a wide character is one code point), not screen columns. `l` is the OSC 8 hyperlinks: `[start, length, url]`, measured the same way (omitted when there are none; history lines carry it too).
 - colours – `""` default, `"0"`…`"15"` ANSI palette index (the plugin applies the theme), or `"#rrggbb"`.
 - `attrs` – bit mask: 1 bold, 2 faint, 4 italic, 8 blink, 32 reverse, 64 conceal, 128 strikethrough, 256 underline.
 - `cur` – cursor position on the screen, `x` in code points of its row. `vis` is false when hidden.
 - `alt` – alternate screen active.
+- `mouse` – true while the program has asked for mouse events (omitted otherwise).
 
 Frames are coalesced: at most one every ~16 ms, spaced ~80 ms apart while a program floods output.

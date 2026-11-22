@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"runtime"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -168,8 +171,12 @@ func TestKeysScrollbackAndDump(t *testing.T) {
 	h.send(map[string]any{"op": "text", "id": "1", "text": "echo nope"})
 	h.untilScreen("echo nope")
 	h.send(map[string]any{"op": "key", "id": "1", "key": "c", "mods": []string{"ctrl"}})
-	// wait for the fresh prompt: the tty discards queued input on SIGINT
-	h.untilScreen("^C\n$")
+	// wait for the fresh prompt: the tty discards queued input on SIGINT.
+	// Whether "^C" is echoed depends on the shell and OS.
+	h.until("prompt after ctrl+c", func(map[string]any) bool {
+		s := h.screen()
+		return strings.Contains(s, "^C\n$") || strings.Contains(s, "nope\n$")
+	})
 	h.send(map[string]any{"op": "text", "id": "1", "text": "i=0; while [ $i -lt 40 ]; do echo line$i; i=$((i+1)); done"})
 	h.send(map[string]any{"op": "key", "id": "1", "key": "enter"})
 	h.untilScreen("line39")
@@ -285,6 +292,20 @@ func TestEncodeKey(t *testing.T) {
 		{"tab", []string{"shift"}, "\x1b[Z"},
 		{"f5", []string{"ctrl"}, "\x1b[15;5~"},
 		{"enter", []string{"alt"}, "\x1b\r"},
+		{"enter", nil, "\r"},
+		{"tab", []string{"alt", "shift"}, "\x1b\x1b[Z"},
+		{"backspace", []string{"ctrl"}, "\x08"},
+		{"PageUp", []string{"Alt", "Ctrl"}, "\x1b[5;7~"},
+		{"home", []string{"shift", "alt", "ctrl"}, "\x1b[1;8H"},
+		{"f1", []string{"shift"}, "\x1b[1;2P"},
+		{"@", []string{"ctrl"}, "\x00"},
+		{" ", []string{"ctrl"}, "\x00"},
+		{"[", []string{"ctrl"}, "\x1b"},
+		{"\\", []string{"ctrl"}, "\x1c"},
+		{"]", []string{"ctrl", "alt"}, "\x1b\x1d"},
+		{"6", []string{"ctrl"}, "\x1e"},
+		{"/", []string{"ctrl"}, "\x1f"},
+		{"?", []string{"ctrl"}, "\x7f"},
 	}
 	for _, c := range cases {
 		got, ok := encodeKey(c.key, parseMods(c.mods))
@@ -292,7 +313,308 @@ func TestEncodeKey(t *testing.T) {
 			t.Errorf("%s+%v = %q (ok=%v), want %q", c.key, c.mods, got, ok, c.want)
 		}
 	}
-	if _, ok := encodeKey("up", 0); ok {
-		t.Error("plain up should be left to the emulator (cursor key mode)")
+	for _, k := range []struct {
+		key  string
+		mods []string
+	}{{"up", nil}, {"up", []string{"alt"}}, {"a", []string{"ctrl"}}, {"x", nil}, {"up", []string{"bogus"}}} {
+		if seq, ok := encodeKey(k.key, parseMods(k.mods)); ok {
+			t.Errorf("%s+%v = %q: should be left to the emulator", k.key, k.mods, seq)
+		}
 	}
+}
+
+func TestKeyEvent(t *testing.T) {
+	if ev, ok := keyEvent("Escape", uv.ModCtrl); !ok || ev.Code != uv.KeyEscape || ev.Mod != uv.ModCtrl {
+		t.Errorf("Escape = %+v %v", ev, ok)
+	}
+	if ev, ok := keyEvent("A", 0); !ok || ev.Code != 'a' {
+		t.Errorf("A = %+v %v (letters are sent lower case, shift comes from mods)", ev, ok)
+	}
+	if ev, ok := keyEvent("é", 0); !ok || ev.Code != 'é' {
+		t.Errorf("é = %+v %v", ev, ok)
+	}
+	if _, ok := keyEvent("notakey", 0); ok {
+		t.Error("unknown key names must be rejected")
+	}
+}
+
+func TestRowEqual(t *testing.T) {
+	a := row{Text: "ab", Runs: []run{{0, 1, "1", "", 0}}, Links: []link{{0, 1, "u"}}}
+	same := row{Text: "ab", Runs: []run{{0, 1, "1", "", 0}}, Links: []link{{0, 1, "u"}}}
+	if !a.equal(&same) {
+		t.Fatal("identical rows differ")
+	}
+	for _, b := range []row{
+		{Text: "ax", Runs: a.Runs, Links: a.Links},
+		{Text: "ab", Runs: []run{{0, 1, "2", "", 0}}, Links: a.Links},
+		{Text: "ab", Runs: a.Runs, Links: []link{{0, 1, "v"}}},
+		{Text: "ab", Runs: a.Runs},
+	} {
+		if a.equal(&b) {
+			t.Errorf("%+v equals %+v", a, b)
+		}
+	}
+	// link URLs are JSON-escaped
+	got, _ := json.Marshal(link{1, 2, "a\"b"})
+	if string(got) != `[1,2,"a\"b"]` {
+		t.Errorf("link json = %s", got)
+	}
+}
+
+func TestBuildRowLinks(t *testing.T) {
+	em := vt.NewEmulator(30, 1)
+	go io.Copy(io.Discard, em)
+	url := "https://example.com/?a=1;b=2"
+	em.WriteString("\x1b]8;;" + url + "\x1b\\see\x1b]8;;\x1b\\ \x1b]8;id=x;file:///tmp/a b\x1b\\世x\x1b]8;;\x1b\\   ")
+	r, _ := buildRow(0, 30, func(x int) *uv.Cell { return em.CellAt(x, 0) }, -1)
+	want := []link{{0, 3, url}, {4, 2, "file:///tmp/a b"}}
+	if r.Text != "see 世x" || len(r.Links) != 2 || r.Links[0] != want[0] || r.Links[1] != want[1] {
+		t.Fatalf("row = %q links = %+v", r.Text, r.Links)
+	}
+	b, _ := json.Marshal(r)
+	if !strings.Contains(string(b), `"l":[[0,3,"https://example.com/?a=1;b=2"],[4,2,"file:///tmp/a b"]]`) {
+		t.Fatalf("json = %s", b)
+	}
+	plain := row{Text: r.Text, Runs: r.Runs}
+	if r.equal(&plain) {
+		t.Fatal("rows differing only in links compare equal")
+	}
+}
+
+func TestMouseReporting(t *testing.T) {
+	h := newHarness(t)
+	spawnSh(t, h)
+	// no mouse mode yet: clicks are dropped and frames say so
+	h.send(map[string]any{"op": "text", "id": "1", "text": "printf '\\033[?1049h\\033[?1000h\\033[?1006h'; cat -v\r"})
+	h.until("mouse mode", func(ev map[string]any) bool {
+		return ev["ev"] == "frame" && ev["alt"] == true && ev["mouse"] == true
+	})
+	h.send(map[string]any{"op": "mouse", "id": "1", "x": 2, "y": 1, "button": "left"})
+	h.untilScreen("^[[<0;3;2M^[[<0;3;2m")
+	// the wheel becomes wheel events at the last click
+	h.send(map[string]any{"op": "wheel", "id": "1", "delta": -1})
+	h.untilScreen("^[[<65;3;2M")
+	h.send(map[string]any{"op": "key", "id": "1", "key": "c", "mods": []string{"ctrl"}})
+	h.send(map[string]any{"op": "text", "id": "1", "text": "printf '\\033[?1000l\\033[?1049l'\r"})
+	h.until("mouse off", func(ev map[string]any) bool {
+		return ev["ev"] == "frame" && ev["alt"] == false && ev["mouse"] == nil
+	})
+	h.send(map[string]any{"op": "kill", "id": "1"})
+	h.until("exit", func(ev map[string]any) bool { return ev["ev"] == "exit" })
+}
+
+// emulatorOutput collects what an emulator sends to its program.
+func emulatorOutput(em *vt.Emulator) func() string {
+	ch := make(chan string, 64)
+	go func() {
+		buf := make([]byte, 256)
+		for {
+			n, err := em.Read(buf)
+			if n > 0 {
+				ch <- string(buf[:n])
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	return func() string {
+		var sb strings.Builder
+		for {
+			select {
+			case s := <-ch:
+				sb.WriteString(s)
+			case <-time.After(50 * time.Millisecond):
+				return sb.String()
+			}
+		}
+	}
+}
+
+func TestEmulatorMouseModes(t *testing.T) {
+	em := vt.NewEmulator(10, 5)
+	read := emulatorOutput(em)
+	click := uv.Mouse{X: 1, Y: 2, Button: uv.MouseLeft}
+	if em.MouseTracking() {
+		t.Fatal("mouse tracking on by default")
+	}
+	em.SendMouse(uv.MouseClickEvent(click))
+	if got := read(); got != "" {
+		t.Fatalf("click without mouse mode sent %q", got)
+	}
+
+	// X10: presses only, in the legacy encoding
+	em.WriteString("\x1b[?9h")
+	if !em.MouseTracking() {
+		t.Fatal("X10 mode not reported")
+	}
+	em.SendMouse(uv.MouseClickEvent(click))
+	em.SendMouse(uv.MouseReleaseEvent(click))
+	if got := read(); got != "\x1b[M"+string(rune(32))+string(rune(32+2))+string(rune(32+3)) {
+		t.Fatalf("X10 click = %q", got)
+	}
+
+	// normal tracking with SGR encoding: press and release
+	em.WriteString("\x1b[?9l\x1b[?1000h\x1b[?1006h")
+	em.SendMouse(uv.MouseClickEvent(click))
+	em.SendMouse(uv.MouseReleaseEvent(click))
+	if got := read(); got != "\x1b[<0;2;3M\x1b[<0;2;3m" {
+		t.Fatalf("SGR click = %q", got)
+	}
+	em.WriteString("\x1b[?1000l")
+	if em.MouseTracking() {
+		t.Fatal("mouse tracking still on after reset")
+	}
+}
+
+func TestWheelWithoutClickUsesCentre(t *testing.T) {
+	h := newHarness(t)
+	spawnSh(t, h)
+	h.send(map[string]any{"op": "text", "id": "1", "text": "printf '\\033[?1049h\\033[?1002h\\033[?1006h'; cat -v\r"})
+	h.until("mouse mode", func(ev map[string]any) bool { return ev["ev"] == "frame" && ev["mouse"] == true })
+	h.send(map[string]any{"op": "wheel", "id": "1", "delta": 1})
+	h.untilScreen("^[[<64;31;6M") // 60x10 grid: column 30, row 5, 1-based
+	// clicks outside the grid are clamped onto it; unknown buttons are left clicks
+	h.send(map[string]any{"op": "mouse", "id": "1", "x": 500, "y": 500, "button": "?", "mods": []string{"ctrl"}})
+	h.untilScreen("^[[<16;60;10M")
+	h.send(map[string]any{"op": "mouse", "id": "1", "x": 0, "y": 0, "button": "right"})
+	h.untilScreen("^[[<2;1;1M")
+	h.send(map[string]any{"op": "kill", "id": "1"})
+	h.until("exit", func(ev map[string]any) bool { return ev["ev"] == "exit" })
+}
+
+// TestWindowsConPTY runs a real cmd.exe through ConPTY (Windows CI only).
+func TestWindowsConPTY(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows only")
+	}
+	h := newHarness(t)
+	h.until("hello", func(ev map[string]any) bool { return ev["ev"] == "hello" })
+	h.send(map[string]any{"op": "spawn", "id": "w", "cmd": []string{"cmd.exe"}, "cols": 80, "rows": 12})
+	h.untilScreen(">")
+	h.send(map[string]any{"op": "text", "id": "w", "text": "echo marker-%OS%\r"})
+	h.untilScreen("marker-Windows_NT")
+	h.send(map[string]any{"op": "resize", "id": "w", "cols": 60, "rows": 8})
+	h.until("resized frame", func(ev map[string]any) bool { return ev["ev"] == "frame" && ev["n"].(float64) == 8 })
+	h.send(map[string]any{"op": "text", "id": "w", "text": "exit 3\r"})
+	ev := h.until("exit", func(ev map[string]any) bool { return ev["ev"] == "exit" })
+	if ev["code"].(float64) != 3 {
+		t.Fatalf("exit code = %v", ev["code"])
+	}
+}
+
+func TestProtocolErrors(t *testing.T) {
+	h := newHarness(t)
+	h.until("hello", func(ev map[string]any) bool { return ev["ev"] == "hello" })
+	isError := func(substr string) func(map[string]any) bool {
+		return func(ev map[string]any) bool {
+			return ev["ev"] == "error" && strings.Contains(ev["msg"].(string), substr)
+		}
+	}
+	h.in.Write([]byte("{not json\n"))
+	h.until("bad request", isError("bad request"))
+	h.send(map[string]any{"op": "spawn", "id": "a"})
+	h.until("spawn without cmd", isError("needs id and cmd"))
+	h.send(map[string]any{"op": "text", "id": "ghost", "text": "x"})
+	h.until("unknown session", isError("no such session"))
+	if _, err := exec.LookPath("sh"); err != nil || runtime.GOOS == "windows" {
+		return
+	}
+	h.send(map[string]any{"op": "spawn", "id": "a", "cmd": []string{"sh"}, "env": map[string]string{"PS1": "$ "}})
+	h.send(map[string]any{"op": "spawn", "id": "a", "cmd": []string{"sh"}})
+	h.until("duplicate id", isError("already exists"))
+	h.send(map[string]any{"op": "frobnicate", "id": "a"})
+	h.until("unknown op", isError(`unknown op "frobnicate"`))
+	h.send(map[string]any{"op": "kill", "id": "a"})
+	h.until("exit", func(ev map[string]any) bool { return ev["ev"] == "exit" })
+}
+
+func TestPasteAndCwd(t *testing.T) {
+	h := newHarness(t)
+	spawnSh(t, h)
+	// a plain paste arrives as typed text, with line breaks as CR
+	h.send(map[string]any{"op": "paste", "id": "1", "text": ""})
+	h.send(map[string]any{"op": "paste", "id": "1", "text": "echo one\r\necho two\n"})
+	h.until("both pasted lines", func(map[string]any) bool {
+		return strings.Contains(h.screen(), "\none\n") && strings.Contains(h.screen(), "\ntwo\n")
+	})
+	// bracketed when the program asks for it
+	h.send(map[string]any{"op": "text", "id": "1", "text": "printf '\\033[?2004hre''ady\\n'; cat -v\r"})
+	h.untilScreen("\nready\n") // bracketed paste mode is on
+	h.send(map[string]any{"op": "paste", "id": "1", "text": "a\nb"})
+	h.send(map[string]any{"op": "key", "id": "1", "key": "enter"})
+	h.until("bracketed paste", func(map[string]any) bool {
+		// the tty echo and cat's copy may interleave: look for the markers
+		scr := h.screen()
+		return strings.Contains(scr, "^[[200~a") && strings.Contains(scr, "b^[[201~")
+	})
+	h.send(map[string]any{"op": "key", "id": "1", "key": "c", "mods": []string{"ctrl"}})
+	h.send(map[string]any{"op": "text", "id": "1", "text": "printf '\\033[?2004l'\r"})
+
+	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
+		dir := t.TempDir()
+		h.send(map[string]any{"op": "text", "id": "1", "text": "cd '" + dir + "'\r"})
+		h.until("cwd", func(ev map[string]any) bool {
+			if ev["ev"] != "cwd" || ev["asked"] != true {
+				h.send(map[string]any{"op": "cwd", "id": "1"})
+				time.Sleep(20 * time.Millisecond)
+				return false
+			}
+			got := ev["cwd"].(string)
+			// macOS reports /private/var/... for /var/...
+			return got == dir || strings.HasSuffix(got, dir)
+		})
+	}
+	h.send(map[string]any{"op": "kill", "id": "1"})
+	h.until("exit", func(ev map[string]any) bool { return ev["ev"] == "exit" })
+}
+
+// When the plugin goes away (stdin closes) every program is killed.
+func TestShutdownKillsSessions(t *testing.T) {
+	sh := needShell(t)
+	h := newHarness(t)
+	h.until("hello", func(ev map[string]any) bool { return ev["ev"] == "hello" })
+	dir := t.TempDir()
+	for _, id := range []string{"1", "2"} {
+		h.send(map[string]any{"op": "spawn", "id": id, "cmd": []string{
+			sh, "-c", "echo $$ > " + dir + "/" + id + "; exec sleep 30"}})
+	}
+	var pids []int
+	for _, id := range []string{"1", "2"} {
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			b, err := os.ReadFile(dir + "/" + id)
+			if pid, perr := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && perr == nil {
+				pids = append(pids, pid)
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("session %s did not start", id)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	h.in.Close()
+	for range h.events { // the event stream ends once serve returns
+	}
+	for _, pid := range pids {
+		deadline := time.Now().Add(5 * time.Second)
+		for alive(pid) {
+			if time.Now().After(deadline) {
+				t.Fatalf("pid %d still running after shutdown", pid)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+}
+
+func alive(pid int) bool {
+	p, err := os.FindProcess(pid)
+	if err != nil {
+		return false
+	}
+	// a killed child stays a zombie until reaped: treat that as gone
+	out, _ := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output()
+	st := strings.TrimSpace(string(out))
+	return p.Signal(syscall.Signal(0)) == nil && st != "" && !strings.HasPrefix(st, "Z")
 }

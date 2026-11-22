@@ -27,6 +27,10 @@ type request struct {
 	Mods  []string          `json:"mods,omitempty"`
 	Text  string            `json:"text,omitempty"`
 	Delta int               `json:"delta,omitempty"`
+	// Mouse events: cell position on the screen (0-based) and the button.
+	X      int    `json:"x,omitempty"`
+	Y      int    `json:"y,omitempty"`
+	Button string `json:"button,omitempty"`
 	// Scrollback is the maximum number of scrollback lines to keep.
 	Scrollback int `json:"scrollback,omitempty"`
 }
@@ -109,6 +113,8 @@ func (s *server) handle(req request) {
 		sess.resize(req.Cols, req.Rows)
 	case "wheel":
 		sess.wheel(req.Delta)
+	case "mouse":
+		sess.mouse(req.X, req.Y, req.Button, req.Mods)
 	case "cwd":
 		s.out.emit(map[string]any{"ev": "cwd", "id": req.ID, "cwd": sess.cwd(), "asked": true})
 	case "refresh":

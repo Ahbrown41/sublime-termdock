@@ -6,11 +6,12 @@ A tabbed terminal dock for Sublime Text 4.
 - **Shell profiles** – bash, zsh, fish, PowerShell, cmd, Git Bash, WSL, or anything else you add (command, args, env, start directory, theme).
 - **Follows your Sublime colour scheme** – the default `auto` theme takes background, text, caret, selection and the ANSI palette from the active scheme and updates when you switch. Fixed themes (Dracula, Solarized Dark, One Light, or your own) can be set globally or per profile.
 - **Colour** – 16 / 256 / truecolor, reverse, faint, underline.
-- **Smooth scrollback** – the history lives in the panel itself, so the wheel / trackpad scrolls it with Sublime's own scrolling. In full-screen programs (less, vim) the wheel sends arrow keys.
-- **Clickable output** – cmd+click (ctrl+click on Windows / Linux) opens URLs, and paths like `src/main.go:42:7` at that line, resolved against the shell's current directory.
+- **Smooth scrollback** – the history lives in the panel itself, so the wheel / trackpad scrolls it with Sublime's own scrolling. While you are scrolled back, a small annotation at the top of the panel shows the tab and a link back to the live screen. In full-screen programs (less, vim) the wheel sends arrow keys.
+- **Mouse in terminal programs** – clicks and the wheel go to programs that ask for the mouse (vim with `set mouse=a`, htop, tmux). Hold shift to select text instead.
+- **Clickable output** – cmd+click (ctrl+click on Windows / Linux) opens URLs, OSC 8 hyperlinks (`ls --hyperlink`, gcc, ripgrep; underlined with dots), and paths like `src/main.go:42:7` at that line, resolved against the shell's current directory. Quote paths that contain spaces.
 - **Out-of-process** – a small Go sidecar (`termdockd`) owns the PTYs, the VT emulation and the scrollback, and sends only changed rows. Sublime's plugin host just paints.
 
-> Status: early. The sidecar and the plugin plumbing are covered by automated tests; the plugin has **not yet been run inside Sublime Text** (see [Known gaps](#known-gaps)).
+> Status: early. The sidecar and the plugin plumbing are covered by automated tests, and the plugin has been used in Sublime Text on macOS (see [Known gaps](#known-gaps)).
 
 ## Install (from source)
 
@@ -61,7 +62,7 @@ All shortcuts except the toggle only apply while the dock has focus. Everything 
 | Shells | `profiles`, `default_profile`, `start_directory`, `env` |
 | Tabs and lifecycle | `close_on_exit`, `confirm_close`, `hide_on_last_close`, `tab_title`, `tab_max_length`, `tab_close_button` |
 | Look | `theme`, `themes`, `theme_overrides`, `font_face`, `font_size`, `line_padding_top` / `_bottom`, `padding`, `block_caret`, `caret_style`, `bold_as_bright` |
-| Behaviour | `wheel_speed`, `open_links`, `copy_on_select`, `bell`, `passthrough_keys`, `scrollback_lines` |
+| Behaviour | `wheel_speed`, `mouse_reporting`, `open_links`, `copy_on_select`, `bell`, `passthrough_keys`, `scrollback_lines` |
 
 [`TermDock.sublime-settings`](TermDock.sublime-settings) documents each one. Changes apply as soon as you save. `passthrough_keys` hands keys back to Sublime (for example `["ctrl+p", "ctrl+b"]`) instead of sending them to the shell.
 
@@ -96,12 +97,13 @@ The panel buffer is the history, then the tab strip line, then the live screen r
 
 ## Known gaps
 
-- **Tested mostly against a fake.** `tests/test_plugin_smoke.py` drives the plugin against a fake of the Sublime API plus the real sidecar, which checks the plumbing but not how Sublime actually draws. It has been run for real on macOS; **Windows is untested** (it cross-compiles, ConPTY via go-pty).
+- **Tested mostly against a fake.** `tests/test_plugin_smoke.py` drives the plugin against a fake of the Sublime API plus the real sidecar, which checks the plumbing but not how Sublime actually draws. It has been run for real on macOS. On Windows, CI runs the sidecar against a real ConPTY, but the plugin has not been used in Sublime there.
 - **UI themes that tint the bottom panel** make coloured text show on boxes of the editor's background colour. Set `"theme_overrides": { "background": "<the panel colour>" }`; Sublime gives plugins no way to read it.
-- **The tab strip sits at the top of the live screen**, so it scrolls out of view with the screen when you scroll back through history. The tab shortcuts still work, and typing or `shift+end` brings you back.
+- **The tab strip sits at the top of the live screen**, so it scrolls out of view when you scroll back through history. An annotation on the top line stands in for it (tab name, ‹ › to switch, ↓ live), and typing or `shift+end` also brings you back.
 - **History is not re-wrapped** when the panel is resized.
 - **Bold / italic** depend on Sublime honouring `font_style` for region scopes; bold falls back to the bright colour (`bold_as_bright`). Strikethrough and blink are not drawn.
-- **No mouse reporting to programs** (clicking inside vim, htop, tmux), and OSC 8 hyperlinks are not followed; only visible URLs and paths are clickable. Paths with spaces are not recognised.
+- **Mouse reporting is clicks and wheel only.** Sublime tells plugins about the press of a click but not the release or drags, so a click is sent as press + release and dragging (selecting in vim, resizing tmux panes) does not reach the program.
+- **Unquoted paths with spaces** are not recognised; quote them, or use a program that prints OSC 8 links.
 - Terminals do not survive a Sublime restart or plugin reload.
 
 ## Development
@@ -110,6 +112,6 @@ The panel buffer is the history, then the tab strip line, then the live screen r
 make test
 ```
 
-runs `go vet`, the sidecar tests under the race detector, and the Python tests. `make keymaps` regenerates the keymap files from `tools/gen_keymaps.py`.
+runs `go vet`, the sidecar tests under the race detector, and the Python tests: unit tests for the screen model, links and styles, and a smoke test that drives the plugin against a fake Sublime API and the real sidecar. CI runs them on Linux and macOS, and runs the sidecar against a real ConPTY on Windows. `make keymaps` regenerates the keymap files from `tools/gen_keymaps.py`.
 
 Bulk output throughput is tracked by `BenchmarkEmulatorLines` in `sidecar/`. Two upstream modules are carried with small performance patches under [`sidecar/third_party`](sidecar/third_party/README.md).

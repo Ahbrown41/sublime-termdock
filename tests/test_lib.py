@@ -124,7 +124,68 @@ class LinksTest(unittest.TestCase):
         self.assertIsNone(links.resolve(here, []))   # a directory is not a file
 
 
+class QuotedPathTest(unittest.TestCase):
+    def test_quoted_paths_with_spaces(self):
+        line = 'error in "my dir/app.py":12:3 here'
+        for col in (line.index('"'), line.index("dir"), line.index("12"), line.index(":3") + 1):
+            self.assertEqual(links.target_at(line, col), ("file", "my dir/app.py", 12, 3), col)
+        self.assertEqual(links.target_at("open 'notes v2.txt' now", 8), ("file", "notes v2.txt", 0, 0))
+        self.assertEqual(links.target_at('cp "C:\\Program Files\\x.exe"', 6),
+                         ("file", "C:\\Program Files\\x.exe", 0, 0))
+        # outside the quotes, the ordinary matcher applies
+        self.assertEqual(links.target_at('"a b.txt" and c.py', 15), ("file", "c.py", 0, 0))
+        # quoted prose is not a path: the word under the pointer is tried instead
+        self.assertEqual(links.target_at('say "hello world" ok', 6), ("file", "hello", 0, 0))
+        self.assertEqual(links.target_at('say "v. 2 is out" ok', 8), ("file", "2", 0, 0))
+        # URLs win over quotes
+        self.assertEqual(links.target_at('"https://x.org/a b"', 3), ("url", "https://x.org/a"))
+
+    def test_file_url_path(self):
+        self.assertEqual(links.file_url_path("file:///tmp/a%20b.txt"), "/tmp/a b.txt")
+        self.assertEqual(links.file_url_path("file://myhost/tmp/x"), "/tmp/x")
+        self.assertIsNone(links.file_url_path("https://example.com/"))
+        self.assertIsNone(links.file_url_path("file://"))
+        drive = links.file_url_path("file:///C:/Users/me/a.txt")
+        self.assertEqual(drive, "C:/Users/me/a.txt" if os.name == "nt" else "/C:/Users/me/a.txt")
+
+
 class ScreenTest(unittest.TestCase):
+    def test_links_and_mouse(self):
+        s = Screen(max_history=100)
+        s.apply({"n": 2, "rows": [{"y": 1, "t": "go here", "l": [[3, 4, "https://a"]]}], "mouse": True})
+        self.assertTrue(s.mouse)
+        self.assertEqual(s.row_link(1, 3), "https://a")
+        self.assertEqual(s.row_link(1, 6), "https://a")
+        self.assertIsNone(s.row_link(1, 7))
+        self.assertIsNone(s.row_link(1, 2))
+        self.assertIsNone(s.row_link(0, 3))
+        self.assertIsNone(s.row_link(5, 0))
+        # a row redrawn without links loses them; the mouse flag follows each frame
+        s.apply({"n": 2, "rows": [{"y": 1, "t": "plain"}]})
+        self.assertIsNone(s.row_link(1, 3))
+        self.assertFalse(s.mouse)
+        # shrinking the grid drops the links of removed rows
+        s.apply({"n": 3, "rows": [{"y": 2, "t": "x", "l": [[0, 1, "u"]]}]})
+        s.apply({"n": 2, "rows": []})
+        self.assertEqual(len(s.row_links), 2)
+
+        # history keeps links by absolute line number
+        hist = [{"t": "h%d" % i} for i in range(50)]
+        hist[10]["l"] = [[0, 2, "file:///ten"]]
+        s.apply({"n": 2, "hist": hist})
+        self.assertEqual(s.history_link(10, 1), "file:///ten")
+        self.assertIsNone(s.history_link(10, 2))
+        self.assertIsNone(s.history_link(11, 0))
+        # trimming moves the index with history_base and forgets old links
+        s.apply({"n": 2, "hist": [{"t": "y"}] * 119 + [{"t": "x", "l": [[0, 1, "late"]]}]})
+        self.assertEqual(s.history_base, 70)      # 170 lines, capped at 100
+        self.assertEqual(list(s.history_links), [169])
+        self.assertEqual(s.history_link(99, 0), "late")
+        self.assertIsNone(s.history_link(10, 1))  # now a different line
+        # a reset forgets every history link
+        s.apply({"n": 2, "reset": True, "hist": [{"t": "fresh"}]})
+        self.assertEqual(s.history_links, {})
+
     def test_rows_and_cursor(self):
         s = Screen()
         delta = s.apply({"n": 3, "rows": [{"y": 0, "t": "a"}, {"y": 2, "t": "c", "r": [[0, 1, "1", "", 0]]}],
@@ -192,6 +253,15 @@ class SidecarTest(unittest.TestCase):
             wait(lambda ev: any(t.startswith("green ünï") for t, _ in screen.rows))
             row = [r for r in screen.rows if r[0].startswith("green")][0]
             self.assertEqual(row[1], [[0, 5, "2", "", 0]])
+            # OSC 8 hyperlinks arrive as link spans; mouse mode as a flag
+            proc.send(op="text", id="a",
+                      text="printf '\\033]8;;https://x.org/?a=1;b=2\\033\\\\link\\033]8;;\\033\\\\ end\\n'\r")
+            wait(lambda ev: any(t.startswith("link end") for t, _ in screen.rows))
+            y = [i for i, (t, _) in enumerate(screen.rows) if t.startswith("link end")][0]
+            self.assertEqual(screen.row_links[y], [[0, 4, "https://x.org/?a=1;b=2"]])
+            self.assertFalse(screen.mouse)
+            proc.send(op="text", id="a", text="printf '\\033[?1000h'\r")
+            wait(lambda ev: screen.mouse)
             proc.send(op="kill", id="a")
             wait(lambda ev: ev.get("ev") == "exit")
         finally:

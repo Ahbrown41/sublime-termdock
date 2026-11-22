@@ -13,6 +13,8 @@ except ImportError:  # pragma: no cover
 
 # Python tracebacks: File "app/main.py", line 12
 _PY_FRAME = re.compile(r'File "([^"]+)", line (\d+)')
+# A quoted path, which may contain spaces: "my dir/a.py":12 or 'b c.txt'
+_QUOTED = re.compile(r"""(["'])([^"'\n]+?)\1(?::(\d+)(?::(\d+))?)?""")
 _URL = re.compile(r"\bhttps?://[^\s<>\"'`]+")
 # A run of path characters, optionally followed by :line or :line:col.
 _PATH = re.compile(r"([\w.@%+=~/\\-]+?)(?::(\d+)(?::(\d+))?)?(?=[^\w.@%+=~/\\-]|$)")
@@ -34,6 +36,11 @@ def target_at(text, col):
         if match.start() <= col < match.start() + len(url):
             return ("url", url)
 
+    for match in _QUOTED.finditer(text):
+        path = match.group(2).strip()
+        if match.start() <= col < match.end() and _looks_like_path(path):
+            return ("file", path, int(match.group(3) or 0), int(match.group(4) or 0))
+
     for match in _PATH.finditer(text):
         if not match.group(0) or not (match.start() <= col < match.end()):
             continue
@@ -42,6 +49,25 @@ def target_at(text, col):
             return None
         return ("file", path, int(match.group(2) or 0), int(match.group(3) or 0))
     return None
+
+
+def _looks_like_path(text):
+    """Quoted text worth trying as a file: has a directory part or an
+    extension (so quoted prose is left alone)."""
+    if "/" in text or "\\" in text:
+        return True
+    return re.search(r"\.\w{1,10}$", text) is not None and " " not in text.split(".")[-1]
+
+
+def file_url_path(url):
+    """The local path of a file:// URL (as sent in OSC 8 links), or None."""
+    if not url.startswith("file://"):
+        return None
+    parsed = urlparse(url)
+    path = unquote(parsed.path)
+    if os.name == "nt" and re.match(r"^/[A-Za-z]:", path):
+        path = path[1:]
+    return path or None
 
 
 def cwd_path(value):

@@ -82,6 +82,11 @@ class Sidecar(object):
                 self.on_event(event)
         finally:
             proc.stdout.close()
+            with self._lock:   # the process is gone: release its stdin pipe too
+                try:
+                    proc.stdin.close()
+                except (OSError, ValueError):
+                    pass
             if self.on_exit:
                 self.on_exit()
 
@@ -104,11 +109,24 @@ class Screen(object):
 
     def __init__(self, max_history=10000):
         self.rows = []          # list of (text, runs); runs are [start, len, fg, bg, attrs]
+        self.row_links = []     # per row: [start, len, url] hyperlink (OSC 8) spans
         self.cursor = None      # (x, y) in code points / rows, or None when hidden
         self.alt = False
+        self.mouse = False      # the program asked for mouse events
         self.history = collections.deque()   # (text, runs), oldest first
         self.history_base = 0   # absolute index of history[0]; only ever grows
+        self.history_links = {}  # absolute history index -> link spans (lines that have any)
         self.max_history = max_history
+
+    def row_link(self, y, col):
+        """URL of the hyperlink at code point col of screen row y, or None."""
+        if 0 <= y < len(self.row_links):
+            return _link_at(self.row_links[y], col)
+        return None
+
+    def history_link(self, index, col):
+        """URL of the hyperlink at code point col of history[index], or None."""
+        return _link_at(self.history_links.get(self.history_base + index), col)
 
     def apply(self, frame):
         """Fold a frame event in and report what changed as a Delta."""
@@ -116,9 +134,12 @@ class Screen(object):
         if frame.get("reset"):
             self.history_base += len(self.history)
             self.history.clear()
+            self.history_links.clear()
             delta.reset = True
         for line in frame.get("hist") or []:
             item = (line.get("t", ""), line.get("r") or [])
+            if line.get("l"):
+                self.history_links[self.history_base + len(self.history)] = line["l"]
             self.history.append(item)
             delta.history.append(item)
         # Trim in chunks, not line by line, so the view is not edited at both
@@ -129,6 +150,8 @@ class Screen(object):
             for _ in range(drop):
                 self.history.popleft()
             self.history_base += drop
+            for key in [k for k in self.history_links if k < self.history_base]:
+                del self.history_links[key]
             delta.trimmed = drop
             if drop >= len(self.history) + drop - len(delta.history):
                 # more was dropped than existed before this frame: simpler to
@@ -139,15 +162,26 @@ class Screen(object):
         resized = n != len(self.rows)
         if n < len(self.rows):
             del self.rows[n:]
+            del self.row_links[n:]
         while len(self.rows) < n:
             self.rows.append(("", []))
+            self.row_links.append([])
         for row in frame.get("rows") or []:
             y = row["y"]
             if 0 <= y < n:
                 self.rows[y] = (row.get("t", ""), row.get("r") or [])
+                self.row_links[y] = row.get("l") or []
                 delta.rows.append(y)
         delta.rows = None if resized else sorted(delta.rows)
         cur = frame.get("cur") or {}
         self.cursor = (cur.get("x", 0), cur.get("y", 0)) if cur.get("vis") else None
         self.alt = bool(frame.get("alt"))
+        self.mouse = bool(frame.get("mouse"))
         return delta
+
+
+def _link_at(links, col):
+    for start, length, url in links or ():
+        if start <= col < start + length:
+            return url
+    return None

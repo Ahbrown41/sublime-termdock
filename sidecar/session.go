@@ -48,6 +48,9 @@ type session struct {
 	histEpoch uint64
 	sent      []row // rows as last sent to the plugin (nil entry = unknown)
 	sentOK    []bool
+	// Where the last mouse click landed, so wheel events (which the plugin
+	// sends without a position) go to the same place. -1 = never clicked.
+	mouseX, mouseY int
 
 	dirty    chan struct{}
 	closed   chan struct{}
@@ -100,6 +103,8 @@ func newSession(req request, out *emitter, done func()) (*session, error) {
 		rows:   rows,
 		dirty:  make(chan struct{}, 1),
 		closed: make(chan struct{}),
+		mouseX: -1,
+		mouseY: -1,
 	}
 	sb := req.Scrollback
 	if sb <= 0 {
@@ -303,6 +308,9 @@ func (s *session) emitFrame() int {
 		"cur":  map[string]any{"x": curX, "y": pos.Y, "vis": curVisible && curX >= 0},
 		"alt":  s.em.IsAltScreen(),
 	}
+	if s.em.MouseTracking() {
+		frame["mouse"] = true
+	}
 	if len(hist) > 0 {
 		frame["hist"] = hist
 	}
@@ -366,22 +374,70 @@ func (s *session) resize(cols, rows int) {
 	s.markDirty()
 }
 
-// wheel turns mouse wheel movement into arrow keys while a full-screen
-// program (pager, editor) is on the alternate screen. On the main screen the
-// plugin scrolls its own copy of the history, so there is nothing to do.
+// wheel hands mouse wheel movement to a full-screen program (pager, editor)
+// on the alternate screen: as wheel events when it asked for the mouse,
+// otherwise as arrow keys. On the main screen the plugin scrolls its own copy
+// of the history, so there is nothing to do.
 func (s *session) wheel(delta int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.em.IsAltScreen() || delta == 0 {
 		return
 	}
-	code, n := uv.KeyUp, delta
-	if delta < 0 {
-		code, n = uv.KeyDown, -delta
+	n := min(abs(delta), 20)
+	if s.em.MouseTracking() {
+		x, y := s.mouseX, s.mouseY
+		if x < 0 || y < 0 || x >= s.cols || y >= s.rows {
+			x, y = s.cols/2, s.rows/2
+		}
+		button := uv.MouseWheelUp
+		if delta < 0 {
+			button = uv.MouseWheelDown
+		}
+		for i := 0; i < n; i++ {
+			s.em.SendMouse(uv.MouseWheelEvent{X: x, Y: y, Button: button})
+		}
+		return
 	}
-	for i := 0; i < min(n, 20); i++ {
+	code := uv.KeyUp
+	if delta < 0 {
+		code = uv.KeyDown
+	}
+	for i := 0; i < n; i++ {
 		s.em.SendKey(uv.KeyPressEvent{Code: code})
 	}
+}
+
+// mouse sends a click (press and release) at a screen cell to a program
+// that asked for mouse events. Sublime reports only the press of a click, so
+// drags cannot be passed on.
+func (s *session) mouse(x, y int, button string, mods []string) {
+	b, ok := map[string]uv.MouseButton{
+		"left":   uv.MouseLeft,
+		"middle": uv.MouseMiddle,
+		"right":  uv.MouseRight,
+	}[button]
+	if !ok {
+		b = uv.MouseLeft
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.em.MouseTracking() {
+		return
+	}
+	x = max(0, min(x, s.cols-1))
+	y = max(0, min(y, s.rows-1))
+	s.mouseX, s.mouseY = x, y
+	m := uv.Mouse{X: x, Y: y, Button: b, Mod: parseMods(mods)}
+	s.em.SendMouse(uv.MouseClickEvent(m))
+	s.em.SendMouse(uv.MouseReleaseEvent(m))
+}
+
+func abs(n int) int {
+	if n < 0 {
+		return -n
+	}
+	return n
 }
 
 // refresh forces the next frame to carry every row.

@@ -10,7 +10,11 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -22,6 +26,32 @@ jobs:
       - run: make build
       - run: make test
       - name: Cross-compile
+        if: matrix.os == 'ubuntu-latest'
         run: make dist
       - name: Keymaps are up to date
+        if: matrix.os == 'ubuntu-latest'
         run: make keymaps && git diff --exit-code
+
+  # The PTY tests above need a POSIX shell; this job runs the sidecar against
+  # a real ConPTY (cmd.exe) and the platform-independent Python tests.
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: sidecar/go.mod
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.8"
+      - name: Build
+        working-directory: sidecar
+        run: go build -o ../bin/termdockd.exe .
+      - name: Vet
+        working-directory: sidecar
+        run: go vet ./...
+      - name: Sidecar tests (ConPTY)
+        working-directory: sidecar
+        run: go test -v -count=1 ./...
+      - name: Python tests
+        run: python -m unittest discover -s tests -v

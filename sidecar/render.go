@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"image/color"
 	"strings"
@@ -37,19 +38,41 @@ func (r run) MarshalJSON() ([]byte, error) {
 	return []byte(fmt.Sprintf("[%d,%d,%q,%q,%d]", r.Start, r.Len, r.Fg, r.Bg, r.Attrs)), nil
 }
 
+// link is a hyperlink (OSC 8) span of a row, in code points of the row
+// text: [start, length, url].
+type link struct {
+	Start int
+	Len   int
+	URL   string
+}
+
+func (l link) MarshalJSON() ([]byte, error) {
+	url, err := json.Marshal(l.URL)
+	if err != nil {
+		return nil, err
+	}
+	return []byte(fmt.Sprintf("[%d,%d,%s]", l.Start, l.Len, url)), nil
+}
+
 // row is one rendered screen line.
 type row struct {
-	Y    int    `json:"y"`
-	Text string `json:"t"`
-	Runs []run  `json:"r,omitempty"`
+	Y     int    `json:"y"`
+	Text  string `json:"t"`
+	Runs  []run  `json:"r,omitempty"`
+	Links []link `json:"l,omitempty"`
 }
 
 func (r *row) equal(o *row) bool {
-	if r.Text != o.Text || len(r.Runs) != len(o.Runs) {
+	if r.Text != o.Text || len(r.Runs) != len(o.Runs) || len(r.Links) != len(o.Links) {
 		return false
 	}
 	for i := range r.Runs {
 		if r.Runs[i] != o.Runs[i] {
+			return false
+		}
+	}
+	for i := range r.Links {
+		if r.Links[i] != o.Links[i] {
 			return false
 		}
 	}
@@ -93,6 +116,7 @@ func styleOf(c *uv.Cell) (fg, bg string, attrs int) {
 func buildRow(y, width int, cellAt func(x int) *uv.Cell, cursorX int) (row, int) {
 	var sb strings.Builder
 	var runs []run
+	var links []link
 	n := 0    // code points written
 	last := 0 // code points up to the last cell that is not a plain blank
 	cursor := -1
@@ -133,6 +157,13 @@ func buildRow(y, width int, cellAt func(x int) *uv.Cell, cursorX int) (row, int)
 				runs = append(runs, run{n, w, fg, bg, attrs})
 			}
 		}
+		if c != nil && c.Link.URL != "" {
+			if k := len(links) - 1; k >= 0 && links[k].Start+links[k].Len == n && links[k].URL == c.Link.URL {
+				links[k].Len += w
+			} else {
+				links = append(links, link{n, w, c.Link.URL})
+			}
+		}
 		sb.WriteString(content)
 		prev = n
 		n += w
@@ -164,10 +195,21 @@ func buildRow(y, width int, cellAt func(x int) *uv.Cell, cursorX int) (row, int)
 			trimmed = append(trimmed, r)
 		}
 		runs = trimmed
+		keptLinks := links[:0]
+		for _, l := range links {
+			if l.Start >= keep {
+				break
+			}
+			if l.Start+l.Len > keep {
+				l.Len = keep - l.Start
+			}
+			keptLinks = append(keptLinks, l)
+		}
+		links = keptLinks
 	} else if keep > n {
 		text += strings.Repeat(" ", keep-n)
 	}
-	return row{Y: y, Text: text, Runs: runs}, cursor
+	return row{Y: y, Text: text, Runs: runs, Links: links}, cursor
 }
 
 func truncateRunes(s string, n int) string {

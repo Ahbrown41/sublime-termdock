@@ -83,6 +83,11 @@ func (e *Emulator) SendMouse(m Mouse) {
 		return
 	}
 
+	// TermDock patch: X10 mode reports button presses only.
+	if _, isRelease := m.(MouseRelease); isRelease && mode == ansi.ModeMouseX10 {
+		return
+	}
+
 	for _, mm := range []ansi.DECMode{
 		// ansi.Utf8ExtMouseMode,
 		ansi.ModeMouseExtSgr,
@@ -112,4 +117,21 @@ func (e *Emulator) SendMouse(m Mouse) {
 	case ansi.ModeMouseExtSgr: // SGR mouse encoding
 		_, _ = io.WriteString(e.pw, ansi.MouseSgr(b, mouse.X, mouse.Y, isRelease))
 	}
+}
+
+// MouseTracking reports whether the program has asked for mouse events.
+// TermDock patch.
+func (e *Emulator) MouseTracking() bool {
+	for _, m := range []ansi.DECMode{
+		ansi.ModeMouseX10,
+		ansi.ModeMouseNormal,
+		ansi.ModeMouseHighlight,
+		ansi.ModeMouseButtonEvent,
+		ansi.ModeMouseAnyEvent,
+	} {
+		if e.isModeSet(m) {
+			return true
+		}
+	}
+	return false
 }

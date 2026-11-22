@@ -119,13 +119,22 @@
 	// Copy to the clipboard as soon as text is selected in the terminal.
 	"copy_on_select": false,
 
+	// Pass clicks and the mouse wheel to programs that ask for the mouse
+	// (vim with "set mouse=a", htop, tmux). Hold shift to select text instead.
+	// Sublime reports only the press of a click, so dragging inside such a
+	// program is not passed on.
+	"mouse_reporting": true,
+
 	// In full-screen programs (less, vim, htop) the mouse wheel sends arrow
-	// keys. This is its sensitivity: 2.0 moves twice as far, 0.5 half as far.
+	// keys (or wheel events, when the program asked for the mouse). This is its sensitivity: 2.0 moves twice as far, 0.5 half as far.
 	// (Scrolling the history itself is Sublime's own scrolling.)
 	"wheel_speed": 1.0,
 
 	// cmd+click (ctrl+click on Windows / Linux) opens the URL or file under
-	// the pointer. Paths like src/main.go:42:7 open at that line and column.
+	// the pointer. Paths like src/main.go:42:7 open at that line and column;
+	// quote a path that contains spaces ("my dir/a.py":3). Hyperlinks that
+	// programs print with OSC 8 (ls --hyperlink, gcc, ripgrep) are underlined
+	// with dots and followed too; file:// links open in Sublime.
 	"open_links": true,
 
 	// What a terminal bell does: "status" (message in the status bar) or "none".

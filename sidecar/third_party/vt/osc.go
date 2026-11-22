@@ -19,7 +19,8 @@ func (e *Emulator) handleOsc(cmd int, data []byte) {
 }
 
 func (e *Emulator) handleTitle(cmd int, data []byte) {
-	parts := bytes.Split(data, []byte{';'})
+	// TermDock patch: split at most twice, so a URL containing ';' is kept.
+	parts := bytes.SplitN(data, []byte{';'}, 3)
 	if len(parts) != 2 {
 		// Invalid, ignore
 		return
@@ -56,7 +57,8 @@ func (e *Emulator) handleDefaultColor(cmd int, data []byte) {
 		return
 	}
 
-	parts := bytes.Split(data, []byte{';'})
+	// TermDock patch: split at most twice, so a URL containing ';' is kept.
+	parts := bytes.SplitN(data, []byte{';'}, 3)
 	if len(parts) == 0 {
 		// Invalid, ignore
 		return
@@ -110,7 +112,8 @@ func (e *Emulator) handleWorkingDirectory(cmd int, data []byte) {
 	}
 
 	// The data is the working directory path.
-	parts := bytes.Split(data, []byte{';'})
+	// TermDock patch: split at most twice, so a URL containing ';' is kept.
+	parts := bytes.SplitN(data, []byte{';'}, 3)
 	if len(parts) != 2 {
 		// Invalid, ignore
 		return
@@ -125,7 +128,8 @@ func (e *Emulator) handleWorkingDirectory(cmd int, data []byte) {
 }
 
 func (e *Emulator) handleHyperlink(cmd int, data []byte) {
-	parts := bytes.Split(data, []byte{';'})
+	// TermDock patch: split at most twice, so a URL containing ';' is kept.
+	parts := bytes.SplitN(data, []byte{';'}, 3)
 	if len(parts) != 3 || cmd != 8 {
 		// Invalid, ignore
 		return

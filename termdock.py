@@ -43,6 +43,12 @@ _themes = {}        # theme name -> Theme
 _ids = itertools.count(1)
 
 NO_UNDO = getattr(sublime, "NO_UNDO", 0)
+# Hyperlinks (OSC 8) are marked with a dotted underline in the text colour.
+LINK_SCOPE = "termdock.link"
+LINK_FLAGS = (sublime.DRAW_NO_FILL | sublime.DRAW_NO_OUTLINE
+              | getattr(sublime, "DRAW_STIPPLED_UNDERLINE", 0) | NO_UNDO)
+# Sublime's mouse buttons (as in .sublime-mousemap) -> terminal buttons.
+MOUSE_BUTTONS = {1: "left", 2: "right", 3: "middle"}
 
 
 def settings():
@@ -330,6 +336,7 @@ class Dock(object):
         self.wheel_acc = 0.0
         self.last_y = None
         self.still = 0
+        self.live_hint = None      # (line, content) of the "back to live" annotation
         self.view = self._make_view()
         self.phantoms = sublime.PhantomSet(self.view, "termdock_tabs")
         self.polling = False
@@ -398,6 +405,7 @@ class Dock(object):
         self.following = True
         self.wheel_acc = 0.0
         self.view.set_viewport_position((0, self.home_y()), False)
+        self.update_live_hint()
 
     def note_viewport(self):
         """Notice the user scrolling away from the live screen (so new output
@@ -419,6 +427,7 @@ class Dock(object):
                     self.wheel_acc -= lines
                     self.active.send("wheel", delta=lines)
             self.following = True
+            self.update_live_hint()
             return
         if self.following:
             if y < home - line * 0.5:
@@ -428,6 +437,53 @@ class Dock(object):
         if self.still >= 2 and y != home and y > home - line * 0.5:
             # came to rest at (or past) the bottom: snap onto the live screen
             self.follow()
+        self.update_live_hint()
+
+    def update_live_hint(self):
+        """While scrolled back through the history the tab strip is out of
+        sight: pin a small annotation to the top visible line instead, with
+        the tab name and a way back to the live screen."""
+        view = self.view
+        top = None
+        if not self.following and self.active and not self.active.screen.alt:
+            y = view.viewport_position()[1]
+            if self.home_y() + view.line_height() > y + view.viewport_extent()[1]:
+                # the strip is below the bottom of the panel: out of sight
+                top = view.rowcol(view.layout_to_text((0, y + view.line_height() * 0.5)))[0]
+        if top is None:
+            if self.live_hint is not None:
+                view.erase_regions("tdlive")
+                self.live_hint = None
+            return
+        index = self.sessions.index(self.active) + 1 if self.active in self.sessions else 0
+        tabs = ""
+        if len(self.sessions) > 1:
+            tabs = ('<a href="prev">‹</a> %d/%d <a href="next">›</a> '
+                    % (index, len(self.sessions)))
+        content = (
+            '<body id="termdock-live"><style>'
+            "a { text-decoration: none; }"
+            ".name { color: var(--foreground); }"
+            "</style>%s<span class=\"name\">%s</span> · <a href=\"live\">↓ live</a></body>"
+            % (tabs, html.escape(self.active.label()[:max(4, int(option("tab_max_length", 32)))]))
+        )
+        if self.live_hint == (top, content):
+            return
+        self.live_hint = (top, content)
+        point = view.text_point(top, 0)
+        view.add_regions(
+            "tdlive", [sublime.Region(point, point)], "termdock.live", "",
+            sublime.DRAW_NO_FILL | sublime.DRAW_NO_OUTLINE | NO_UNDO,
+            annotations=[content], on_navigate=self.on_live_hint_click,
+        )
+
+    def on_live_hint_click(self, href):
+        if href == "live":
+            self.follow()
+            self.update_live_hint()
+        elif href in ("prev", "next"):
+            self.cycle(-1 if href == "prev" else 1)
+        self.window.focus_view(self.view)
 
     def visible(self):
         return self.window.active_panel() == PANEL_ID
@@ -738,12 +794,17 @@ class Dock(object):
             return
         view, cache, used = self.view, {}, {}
         blocks = {}   # block -> (fills, underlines)
+        link_blocks = {}  # block -> link regions
         first_line = FIRST_HISTORY_LINE + (first_abs - screen.history_base)
         for i, (_, runs) in enumerate(lines):
-            if not runs:
+            spans = screen.history_links.get(first_abs + i)
+            if not runs and not spans:
                 continue
             base = view.text_point(first_line + i, 0)
-            fills, underlines = blocks.setdefault((first_abs + i) // HISTORY_BLOCK, ({}, {}))
+            block = (first_abs + i) // HISTORY_BLOCK
+            if spans:
+                link_blocks.setdefault(block, []).extend(_link_regions(base, spans))
+            fills, underlines = blocks.setdefault(block, ({}, {}))
             for start, length, style in self._styles_for(runs, cache):
                 scope = style.scope()
                 used[scope] = style
@@ -755,6 +816,10 @@ class Dock(object):
         for block, (fills, underlines) in blocks.items():
             keys = self._add_regions("tdh%d" % block, fills, underlines, merge=True)
             self.history_keys.setdefault(block, set()).update(keys)
+        for block, regions in link_blocks.items():
+            key = "tdh%dl" % block
+            view.add_regions(key, view.get_regions(key) + regions, LINK_SCOPE, "", LINK_FLAGS)
+            self.history_keys.setdefault(block, set()).add(key)
 
     def _forget_history_before(self, first_abs):
         """Drop the region keys of blocks whose lines have all been trimmed."""
@@ -778,12 +843,15 @@ class Dock(object):
         if theme is None:
             return
         cache, used = {}, {}
-        fills, underlines = {}, {}
+        fills, underlines, link_regions = {}, {}, []
         first = self.strip_line + 1
         for y, (_, runs) in enumerate(screen.rows):
-            if not runs:
+            spans = screen.row_links[y] if y < len(screen.row_links) else None
+            if not runs and not spans:
                 continue
             base = view.text_point(first + y, 0)
+            if spans:
+                link_regions.extend(_link_regions(base, spans))
             for start, length, style in self._styles_for(runs, cache):
                 scope = style.scope()
                 used[scope] = style
@@ -793,6 +861,9 @@ class Dock(object):
                     underlines.setdefault(scope, []).append(region)
         theme.ensure(used.values())
         keys = self._add_regions("td", fills, underlines)
+        if link_regions:
+            view.add_regions("tdl", link_regions, LINK_SCOPE, "", LINK_FLAGS)
+            keys.add("tdl")
         for stale in self.region_keys - keys:
             view.erase_regions(stale)
         self.region_keys = keys
@@ -808,6 +879,20 @@ class Dock(object):
         if cursor is not None:
             point = self.view.text_point(self.strip_line + 1 + cursor[1], 0) + cursor[0]
             selection.add(sublime.Region(point, point))
+
+    def cell_at(self, event):
+        """Screen cell (col, row) under a mouse event, or None when the event
+        is outside the live screen (on the tab strip or in the history)."""
+        view = self.view
+        em, line = view.em_width(), view.line_height()
+        if em <= 0 or line <= 0:
+            return None
+        x, y = view.window_to_layout((event["x"], event["y"]))
+        origin = view.text_to_layout(view.text_point(self.strip_line + 1, 0))
+        col, row = int((x - origin[0]) // em), int((y - origin[1]) // line)
+        if row < 0 or col < 0:
+            return None
+        return (col, row)
 
     def show_dump(self, session, text):
         view = self.window.new_file()
@@ -1041,7 +1126,18 @@ def _open_at(view, event):
         return False
     point = view.window_to_text((event["x"], event["y"]))
     line = view.line(point)
-    target = links.target_at(view.substr(line), point - line.begin())
+    col = point - line.begin()
+    url = _hyperlink_at(session, view.rowcol(point)[0], col)
+    if url:
+        path = links.file_url_path(url)
+        if path is None:
+            webbrowser.open(url)
+        elif os.path.isfile(path):
+            session.dock.window.open_file(path)
+        else:
+            sublime.status_message("TermDock: no file %s" % path)
+        return True
+    target = links.target_at(view.substr(line), col)
     if target is None:
         return False
     if target[0] == "url":
@@ -1052,6 +1148,38 @@ def _open_at(view, event):
     if not session.send("cwd"):
         session.pending_link = None
         session.dock.open_file(session, *target[1:])
+    return True
+
+
+def _hyperlink_at(session, line, col):
+    """URL of the OSC 8 hyperlink at a buffer line and code point column."""
+    dock, screen = session.dock, session.screen
+    if line < dock.strip_line:
+        return screen.history_link(line - FIRST_HISTORY_LINE, col)
+    if line > dock.strip_line:
+        return screen.row_link(line - dock.strip_line - 1, col)
+    return None
+
+
+def _link_regions(base, spans):
+    return [sublime.Region(base + start, base + start + length) for start, length, _ in spans]
+
+
+def _send_click(view, args):
+    """Hand a click to a program that asked for mouse events. Returns True
+    if the click was sent (and must not move Sublime's caret)."""
+    session = _active_session(view)
+    event = args.get("event")
+    if (session is None or not session.screen.mouse or not event
+            or not option("mouse_reporting", True)):
+        return False
+    cell = session.dock.cell_at(event)
+    if cell is None:
+        return False
+    button = MOUSE_BUTTONS.get(event.get("button", 1), "left")
+    mods = [m for m, on in (event.get("modifier_keys") or {}).items()
+            if on and m in ("alt", "ctrl")]
+    session.send("mouse", x=cell[0], y=cell[1], button=button, mods=mods)
     return True
 
 
@@ -1117,14 +1245,18 @@ class TermdockListener(sublime_plugin.EventListener):
         return None
 
     def on_text_command(self, view, name, args):
+        if name != "drag_select" or not args or not view.settings().get("termdock_view"):
+            return None
         # cmd+click (ctrl+click on Windows/Linux) arrives as an additive
         # drag_select; in the terminal it opens the link or file under it.
-        if name != "drag_select" or not args or not args.get("additive"):
+        if args.get("additive"):
+            event = args.get("event")
+            if event and option("open_links", True) and _open_at(view, event):
+                return ("termdock_noop", {})
             return None
-        if not view.settings().get("termdock_view") or not option("open_links", True):
-            return None
-        event = args.get("event")
-        if event and _open_at(view, event):
+        # A plain click goes to a program that asked for the mouse (vim,
+        # htop, tmux). Shift+click still selects text, as in other terminals.
+        if not args.get("extend") and _send_click(view, args):
             return ("termdock_noop", {})
         return None
 
