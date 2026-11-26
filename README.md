@@ -13,7 +13,13 @@ A tabbed terminal dock for Sublime Text 4.
 
 > Status: early. The sidecar and the plugin plumbing are covered by automated tests, and the plugin has been used in Sublime Text on macOS (see [Known gaps](#known-gaps)).
 
-## Install (from source)
+## Install
+
+### Package Control
+
+Command palette → **Package Control: Install Package** → **TermDock**. The package for your OS and CPU (macOS, Linux and Windows, Intel/AMD and ARM) already includes the sidecar, so there is nothing to build.
+
+### From source
 
 Needs Sublime Text 4 and Go 1.25+ to build the sidecar.
 
@@ -33,7 +39,7 @@ On Windows without `make`:
 cd TermDock\sidecar && go build -o ..\bin\termdockd.exe .
 ```
 
-The plugin looks for `bin/termdockd-<os>-<arch>`, then `bin/termdockd`, then `termdockd` on `PATH`, or set `sidecar_path` in the settings. `make dist` cross-compiles all six OS/arch pairs.
+The plugin looks for `bin/termdockd-<os>-<arch>`, then `bin/termdockd`, then `termdockd` on `PATH`, or set `sidecar_path` in the settings. `make dist` cross-compiles all six OS/arch pairs, and `make package` turns them into the per-platform release packages (see [`docs/releasing.md`](docs/releasing.md)).
 
 ## Use
 

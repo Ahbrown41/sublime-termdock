@@ -25,9 +25,9 @@ jobs:
           python-version: "3.8"
       - run: make build
       - run: make test
-      - name: Cross-compile
+      - name: Cross-compile and package
         if: matrix.os == 'ubuntu-latest'
-        run: make dist
+        run: make package
       - name: Keymaps are up to date
         if: matrix.os == 'ubuntu-latest'
         run: make keymaps && git diff --exit-code

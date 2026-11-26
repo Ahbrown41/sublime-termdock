@@ -754,6 +754,35 @@ class PluginSmokeTest(unittest.TestCase):
         self.pump(lambda: not dock.sessions, "last close")
 
 
+    def test_sidecar_lookup_for_installed_packages(self):
+        import zipfile
+        td, sub = self.td, sys.modules["sublime"]
+        names = ("termdockd-linux-amd64", "termdockd")
+
+        # Unpacked by Package Control: zipfile drops the exec bit; it is restored.
+        plain = os.path.join(_tmp, "termdockd-noexec")
+        shutil.copy(BINARY, plain)
+        os.chmod(plain, 0o644)
+        self.assertEqual(td._ensure_executable(plain), plain)
+        self.assertTrue(os.access(plain, os.X_OK))
+
+        # Left zipped in Installed Packages: copied out to the cache once.
+        archive = os.path.join(_tmp, "TermDock.sublime-package")
+        with zipfile.ZipFile(archive, "w") as zf:
+            zf.write(BINARY, "bin/termdockd-linux-amd64")
+        sub.cache_path = lambda: os.path.join(_tmp, "cache")
+        try:
+            path = td._extract_from_package(archive, names)
+            self.assertTrue(path.startswith(os.path.join(_tmp, "cache", "TermDock")))
+            self.assertTrue(os.access(path, os.X_OK))
+            with open(path, "rb") as a, open(BINARY, "rb") as b:
+                self.assertEqual(a.read(), b.read())
+            self.assertEqual(td._extract_from_package(archive, names), path)
+            self.assertIsNone(td._extract_from_package(archive, ("termdockd-nope",)))
+            self.assertIsNone(td._extract_from_package(plain, names))  # not a zip
+        finally:
+            del sub.cache_path
+
     def test_commands_and_events(self):
         td, sub = self.td, sys.modules["sublime"]
         td._docks.clear()

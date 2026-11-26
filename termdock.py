@@ -78,12 +78,52 @@ def _sidecar_path():
     goos = {"osx": "darwin"}.get(sublime.platform(), sublime.platform())
     goarch = {"x64": "amd64", "x32": "386"}.get(sublime.arch(), sublime.arch())
     exe = ".exe" if goos == "windows" else ""
-    bin_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bin")
-    for name in ("termdockd-%s-%s%s" % (goos, goarch, exe), "termdockd" + exe):
-        candidate = os.path.join(bin_dir, name)
+    names = ("termdockd-%s-%s%s" % (goos, goarch, exe), "termdockd" + exe)
+    package_dir = os.path.dirname(os.path.abspath(__file__))
+    for name in names:
+        candidate = os.path.join(package_dir, "bin", name)
         if os.path.isfile(candidate):
-            return candidate
+            return _ensure_executable(candidate)
+    if package_dir.endswith(".sublime-package"):
+        extracted = _extract_from_package(package_dir, names)
+        if extracted:
+            return extracted
     return shutil.which("termdockd")
+
+
+def _ensure_executable(path):
+    """Package Control unzips with Python's zipfile, which drops the exec bit."""
+    if os.name != "nt" and not os.access(path, os.X_OK):
+        try:
+            os.chmod(path, os.stat(path).st_mode | 0o755)
+        except OSError:
+            pass
+    return path
+
+
+def _extract_from_package(archive, names):
+    """When installed as a zipped .sublime-package, copy the sidecar to the cache."""
+    import zipfile
+    try:
+        with zipfile.ZipFile(archive) as zf:
+            for name in names:
+                try:
+                    info = zf.getinfo("bin/" + name)
+                except KeyError:
+                    continue
+                stamp = "%d-%d" % (info.file_size, info.CRC)
+                dest_dir = os.path.join(sublime.cache_path(), "TermDock", stamp)
+                dest = os.path.join(dest_dir, name)
+                if not os.path.isfile(dest):
+                    os.makedirs(dest_dir, exist_ok=True)
+                    tmp = dest + ".tmp"
+                    with zf.open(info) as src, open(tmp, "wb") as out:
+                        shutil.copyfileobj(src, out)
+                    os.replace(tmp, dest)
+                return _ensure_executable(dest)
+    except (OSError, zipfile.BadZipFile):
+        pass
+    return None
 
 
 def sidecar():
@@ -94,9 +134,10 @@ def sidecar():
     path = _sidecar_path()
     if not path:
         sublime.error_message(
-            "TermDock: the termdockd sidecar was not found.\n\n"
-            "Build it with `make build` in the TermDock package folder (needs Go), "
-            "or set \"sidecar_path\" in the TermDock settings."
+            "TermDock: the termdockd sidecar for %s-%s was not found.\n\n"
+            "Package Control installs include it. From a git checkout, build it with "
+            "`make build` in the TermDock package folder (needs Go), or set "
+            "\"sidecar_path\" in the TermDock settings." % (sublime.platform(), sublime.arch())
         )
         return None
     proc = Sidecar(
