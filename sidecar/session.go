@@ -123,6 +123,16 @@ func newSession(req request, out *emitter, done func()) (*session, error) {
 			out.emit(map[string]any{"ev": "cwd", "id": s.id, "cwd": dir})
 		},
 	})
+	// Desktop notifications from programs (agent CLIs use these to say a
+	// turn is done or input is needed): OSC 9 and OSC 777 ;notify.
+	for _, cmd := range []int{9, 777} {
+		s.em.RegisterOscHandler(cmd, func(data []byte) bool {
+			if title, body, ok := parseNotify(data); ok {
+				out.emit(map[string]any{"ev": "notify", "id": s.id, "title": title, "body": body})
+			}
+			return true
+		})
+	}
 
 	go s.readLoop()
 	go s.replyLoop()
@@ -336,6 +346,55 @@ func (s *session) sendKey(key string, mods []string) {
 	if ev, ok := keyEvent(key, mod); ok {
 		s.em.SendKey(ev)
 	}
+}
+
+// setFocus tells the program the terminal gained or lost focus, when it asked
+// for focus events (mode 1004).
+func (s *session) setFocus(focused bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if focused {
+		s.em.Focus()
+	} else {
+		s.em.Blur()
+	}
+}
+
+// parseNotify reads an OSC 9 or OSC 777 payload (with its number) as a
+// notification. OSC 9 is iTerm2's "9;<message>"; ConEmu reuses OSC 9 with a
+// numeric subcommand ("9;4;1;50" is a progress bar), and those are not
+// notifications. OSC 777 is "777;notify;<title>;<body>".
+func parseNotify(data []byte) (title, body string, ok bool) {
+	cmd, rest, _ := strings.Cut(string(data), ";")
+	switch cmd {
+	case "9":
+		i := 0
+		for i < len(rest) && rest[i] >= '0' && rest[i] <= '9' {
+			i++
+		}
+		if i > 0 && (i == len(rest) || rest[i] == ';') {
+			return "", "", false
+		}
+		body = rest
+	case "777":
+		kind, args, _ := strings.Cut(rest, ";")
+		if kind != "notify" {
+			return "", "", false
+		}
+		title, body, _ = strings.Cut(args, ";")
+	default:
+		return "", "", false
+	}
+	title, body = clip(strings.TrimSpace(title)), clip(strings.TrimSpace(body))
+	return title, body, title != "" || body != ""
+}
+
+func clip(s string) string {
+	const max = 500
+	if r := []rune(s); len(r) > max {
+		return string(r[:max]) + "…"
+	}
+	return s
 }
 
 func (s *session) sendText(text string) {

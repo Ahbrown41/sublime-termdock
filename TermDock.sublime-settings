@@ -137,7 +137,18 @@
 	// with dots and followed too; file:// links open in Sublime.
 	"open_links": true,
 
-	// What a terminal bell does: "status" (message in the status bar) or "none".
+	// When a program needs you and you are not looking at its terminal, its
+	// tab gets an orange dot until you switch to it. Two kinds of signal:
+	//
+	// Notifications (OSC 9 / OSC 777) carry a message, e.g. an agent CLI
+	// saying its turn is done or it is waiting for approval:
+	//   "desktop" - dot, status bar message and a desktop notification
+	//   "status"  - dot and status bar message
+	//   "none"    - ignore them
+	"notifications": "desktop",
+
+	// The terminal bell (BEL), which shells also ring on a failed tab
+	// completion. Same choices as "notifications".
 	"bell": "status",
 
 	// Keys the terminal should NOT capture, so Sublime handles them as usual,

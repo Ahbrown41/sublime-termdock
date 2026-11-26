@@ -403,6 +403,58 @@ func TestMouseReporting(t *testing.T) {
 	h.until("exit", func(ev map[string]any) bool { return ev["ev"] == "exit" })
 }
 
+func TestParseNotify(t *testing.T) {
+	for _, tc := range []struct {
+		in, title, body string
+		ok              bool
+	}{
+		{"9;Build finished", "", "Build finished", true},
+		{"9;\n\nClaude is waiting for your input", "", "Claude is waiting for your input", true},
+		{"9;3 tests failed", "", "3 tests failed", true},
+		{"9;4;1;50", "", "", false}, // ConEmu progress
+		{"9;4", "", "", false},
+		{"9;", "", "", false},
+		{"777;notify;Codex;Turn complete", "Codex", "Turn complete", true},
+		{"777;notify;Only title", "Only title", "", true},
+		{"777;notify;a;b;c", "a", "b;c", true},
+		{"777;preexec", "", "", false},
+		{"8;;http://x", "", "", false},
+	} {
+		title, body, ok := parseNotify([]byte(tc.in))
+		if title != tc.title || body != tc.body || ok != tc.ok {
+			t.Errorf("parseNotify(%q) = %q, %q, %v; want %q, %q, %v", tc.in, title, body, ok, tc.title, tc.body, tc.ok)
+		}
+	}
+	long := strings.Repeat("é", 600)
+	if _, body, _ := parseNotify([]byte("9;" + long)); len([]rune(body)) != 501 {
+		t.Errorf("long body not clipped: %d runes", len([]rune(body)))
+	}
+}
+
+func TestNotifyAndFocus(t *testing.T) {
+	h := newHarness(t)
+	spawnSh(t, h)
+	h.send(map[string]any{"op": "text", "id": "1", "text": "printf '\\033]9;4;1;50\\007\\033]9;turn done\\007\\033]777;notify;Agent;needs input\\007'\r"})
+	first := h.until("OSC 9", func(ev map[string]any) bool { return ev["ev"] == "notify" })
+	if first["body"] != "turn done" || first["title"] != nil && first["title"] != "" {
+		t.Fatalf("OSC 9 event = %v (the progress sequence must not notify)", first)
+	}
+	second := h.until("OSC 777", func(ev map[string]any) bool { return ev["ev"] == "notify" })
+	if second["title"] != "Agent" || second["body"] != "needs input" {
+		t.Fatalf("OSC 777 event = %v", second)
+	}
+	// focus events reach the program only after it turns mode 1004 on
+	h.send(map[string]any{"op": "focus", "id": "1", "focused": true})
+	h.send(map[string]any{"op": "text", "id": "1", "text": "printf '\\033[?1004h'; cat -v\r"})
+	h.untilScreen("cat -v")
+	time.Sleep(100 * time.Millisecond)
+	h.send(map[string]any{"op": "focus", "id": "1", "focused": false})
+	h.send(map[string]any{"op": "focus", "id": "1", "focused": true})
+	h.untilScreen("^[[O^[[I")
+	h.send(map[string]any{"op": "kill", "id": "1"})
+	h.until("exit", func(ev map[string]any) bool { return ev["ev"] == "exit" })
+}
+
 // emulatorOutput collects what an emulator sends to its program.
 func emulatorOutput(em *vt.Emulator) func() string {
 	ch := make(chan string, 64)

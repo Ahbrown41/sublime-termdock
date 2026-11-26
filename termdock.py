@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 
 import sublime
 import sublime_plugin
@@ -185,8 +186,14 @@ def _dispatch(event):
             target, session.pending_link = session.pending_link, None
             dock.open_file(session, *target)
     elif kind == "bell":
-        if option("bell", "status") == "status":
-            sublime.status_message("TermDock: bell (%s)" % session.label())
+        mode = option("bell", "status")
+        if mode != "none":
+            _attend(session, "", "", desktop=mode == "desktop")
+    elif kind == "notify":
+        mode = option("notifications", "desktop")
+        if mode != "none":
+            _attend(session, event.get("title") or "", event.get("body") or "",
+                    desktop=mode == "desktop")
     elif kind == "exit":
         code = event.get("code", 0)
         if code:
@@ -203,6 +210,67 @@ def _dispatch(event):
             dock.remove(session)
     elif kind == "dump":
         dock.show_dump(session, event.get("text", ""))
+
+
+def _attend(session, title, body, desktop):
+    """A program rang the bell or sent a notification (an agent CLI saying
+    its turn is done or it needs input). Unless the user is looking at that
+    terminal, mark its tab until they do, and tell them."""
+    dock = session.dock
+    if dock.looking_at(session):
+        return
+    message = body or title
+    session.attention = message or "bell"
+    dock.draw_tabs()
+    dock.update_live_hint()
+    if message:
+        sublime.status_message("TermDock: %s: %s" % (session.label(), message))
+    else:
+        sublime.status_message("TermDock: bell (%s)" % session.label())
+    if desktop:
+        heading = title if title and body else session.label()
+        _desktop_notify("%s (TermDock)" % heading, body or "Needs your attention")
+
+
+_WINDOWS_TOAST = (
+    "[Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime] | Out-Null;"
+    "$m=[Windows.UI.Notifications.ToastNotificationManager];"
+    "$x=$m::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02);"
+    "$t=$x.GetElementsByTagName('text');"
+    "$t.Item(0).AppendChild($x.CreateTextNode($env:TERMDOCK_TITLE)) | Out-Null;"
+    "$t.Item(1).AppendChild($x.CreateTextNode($env:TERMDOCK_BODY)) | Out-Null;"
+    "$m::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe')"
+    ".Show([Windows.UI.Notifications.ToastNotification]::new($x))"
+)
+
+
+def _desktop_notify(title, body):
+    """Show an OS notification without blocking Sublime. Text is passed as
+    arguments or environment variables, never spliced into a script."""
+    platform = sublime.platform()
+    env, flags = None, 0
+    if platform == "osx":
+        cmd = ["osascript", "-e", "on run argv",
+               "-e", "display notification (item 2 of argv) with title (item 1 of argv)",
+               "-e", "end run", title, body]
+    elif platform == "windows":
+        cmd = ["powershell", "-NoProfile", "-NonInteractive", "-Command", _WINDOWS_TOAST]
+        env = dict(os.environ, TERMDOCK_TITLE=title, TERMDOCK_BODY=body)
+        flags = 0x08000000  # CREATE_NO_WINDOW
+    elif shutil.which("notify-send"):
+        cmd = ["notify-send", "--app-name=Sublime Text", title, body]
+    else:
+        return
+
+    def run():
+        try:
+            subprocess.run(cmd, env=env, creationflags=flags, timeout=15,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    sublime.set_timeout_async(run, 0)
 
 
 # --------------------------------------------------------------------------
@@ -341,6 +409,8 @@ class Session(object):
         self.title = ""        # title set by the program (OSC 0/2)
         self.cwd = ""
         self.unseen = False
+        self.attention = None  # message from a bell/notification not yet seen
+        self.focused = False   # last focus state sent to the program
         self.exited = False    # program ended but the tab was kept
         self.closing = False   # the user asked to close it
         self.start_dir = ""
@@ -378,6 +448,7 @@ class Dock(object):
         self.last_y = None
         self.still = 0
         self.live_hint = None      # (line, content) of the "back to live" annotation
+        self.focused = False       # the dock view has keyboard focus
         self.view = self._make_view()
         self.phantoms = sublime.PhantomSet(self.view, "termdock_tabs")
         self.polling = False
@@ -505,8 +576,10 @@ class Dock(object):
             '<body id="termdock-live"><style>'
             "a { text-decoration: none; }"
             ".name { color: var(--foreground); }"
-            "</style>%s<span class=\"name\">%s</span> · <a href=\"live\">↓ live</a></body>"
-            % (tabs, html.escape(self.active.label()[:max(4, int(option("tab_max_length", 32)))]))
+            ".alert { color: var(--orangish); }"
+            "</style>%s%s<span class=\"name\">%s</span> · <a href=\"live\">↓ live</a></body>"
+            % ('<span class="alert">●</span> ' if any(s.attention for s in self.sessions) else "",
+               tabs, html.escape(self.active.label()[:max(4, int(option("tab_max_length", 32)))]))
         )
         if self.live_hint == (top, content):
             return
@@ -528,6 +601,28 @@ class Dock(object):
 
     def visible(self):
         return self.window.active_panel() == PANEL_ID
+
+    def looking_at(self, session):
+        """True while the user has this session's terminal in front of them."""
+        return session is self.active and self.focused and self.visible()
+
+    def set_focused(self, focused):
+        """The dock view gained or lost keyboard focus."""
+        self.focused = focused
+        if focused and self.active is not None and self.active.attention:
+            self.active.attention = None
+            self.draw_tabs()
+            self.update_live_hint()
+        self._send_focus()
+
+    def _send_focus(self):
+        # Programs that ask for focus events (mode 1004) learn when their
+        # terminal is in front of the user; agents use it to decide whether
+        # to notify.
+        for session in self.sessions:
+            want = session is self.active and self.focused
+            if session.focused != want and session.send("focus", focused=want):
+                session.focused = want
 
     def show(self, focus=True):
         self.window.run_command("show_panel", {"panel": PANEL_ID})
@@ -616,6 +711,8 @@ class Dock(object):
     def activate(self, session):
         self.active = session
         session.unseen = False
+        session.attention = None
+        self._send_focus()
         self.apply_theme()
         self.draw_tabs()
         self.paint(None)
@@ -699,7 +796,12 @@ class Dock(object):
         for session in self.sessions:
             classes = "tab active" if session is self.active else "tab"
             label = html.escape(session.label()[:max(4, int(option("tab_max_length", 32)))])
-            dot = '<span class="dot">●</span> ' if session.unseen else ""
+            if session.attention:
+                dot = '<span class="alert">●</span> '
+            elif session.unseen:
+                dot = '<span class="dot">●</span> '
+            else:
+                dot = ""
             close = '<a class="x" href="close:%s">×</a>' % session.id if option("tab_close_button", True) else ""
             parts.append(
                 '<span class="%s"><a class="name" href="switch:%s">%s%s</a>%s</span>'
@@ -716,6 +818,7 @@ class Dock(object):
             ".tab.active a.name { color: var(--foreground); }"
             ".x { padding-left: 7px; color: color(var(--foreground) alpha(0.35)); }"
             ".dot { color: var(--accent); }"
+            ".alert { color: var(--orangish); }"
             ".new { padding: 1px 6px; }"
             "</style>%s</body>" % "".join(parts)
         )
@@ -1276,7 +1379,19 @@ class TermdockListener(sublime_plugin.EventListener):
     def on_activated(self, view):
         window = view.window()
         if window is not None:
-            _panel_focus[window.id()] = bool(view.settings().get("termdock_view"))
+            ours = bool(view.settings().get("termdock_view"))
+            _panel_focus[window.id()] = ours
+            dock = _docks.get(window.id())
+            if dock is not None and dock.focused != ours:
+                dock.set_focused(ours)
+
+    def on_deactivated(self, view):
+        # also fires when Sublime itself loses focus
+        window = view.window()
+        if window is not None and view.settings().get("termdock_view"):
+            dock = _docks.get(window.id())
+            if dock is not None and dock.focused:
+                dock.set_focused(False)
 
     def on_query_context(self, view, key, operator, operand, match_all):
         # Key bindings that send a key to the terminal carry this context, so

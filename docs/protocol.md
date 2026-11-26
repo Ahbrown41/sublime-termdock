@@ -15,6 +15,7 @@ Every request has `op` and a session `id` chosen by the plugin.
 | `resize` | `cols`, `rows` | resize the PTY and grid; the next frame carries every row |
 | `wheel` | `delta` (lines, + is up) | on the alternate screen, send that many wheel events (when the program asked for the mouse, at the last clicked cell, else the middle of the screen) or up/down arrow keys; ignored on the main screen, where the plugin scrolls its own copy of the history |
 | `mouse` | `x`, `y` (screen cell, 0-based), `button` (`left`/`middle`/`right`), `mods` | send a click (press, then release) when the program asked for mouse events; ignored otherwise. Positions are clamped onto the screen |
+| `focus` | `focused` (bool) | tell the program the terminal gained or lost focus; sent as `CSI I` / `CSI O` only when the program enabled focus events (mode 1004) |
 | `cwd` | | reply with a `cwd` event (`asked: true`) giving the program's working directory (Linux, macOS; empty elsewhere) |
 | `refresh` | | make the next frame carry every row and the whole history (as a `reset`) |
 | `dump` | | reply with a `dump` event holding scrollback + screen as plain text |
@@ -29,6 +30,7 @@ Every request has `op` and a session `id` chosen by the plugin.
 | `title` | `title` | the program set the window title |
 | `cwd` | `cwd`, `asked` | the shell reported its directory (OSC 7, a `file://` URL), or the reply to a `cwd` request (a path, `asked: true`) |
 | `bell` | | BEL |
+| `notify` | `title`, `body` | the program sent a desktop notification: OSC 9 (`body` only; ConEmu's numeric OSC 9 subcommands such as `9;4` progress are ignored) or OSC 777 `notify` (`title` and `body`). Each is trimmed and clipped to 500 characters |
 | `dump` | `text` | reply to `dump` |
 | `exit` | `code` | the program ended; the session is gone |
 | `error` | `msg` | a request failed |

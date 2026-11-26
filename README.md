@@ -9,6 +9,7 @@ A tabbed terminal dock for Sublime Text 4.
 - **Smooth scrollback** – the history lives in the panel itself, so the wheel / trackpad scrolls it with Sublime's own scrolling. While you are scrolled back, a small annotation at the top of the panel shows the tab and a link back to the live screen. In full-screen programs (less, vim) the wheel sends arrow keys.
 - **Mouse in terminal programs** – clicks and the wheel go to programs that ask for the mouse (vim with `set mouse=a`, htop, tmux). Hold shift to select text instead.
 - **Clickable output** – cmd+click (ctrl+click on Windows / Linux) opens URLs, OSC 8 hyperlinks (`ls --hyperlink`, gcc, ripgrep; underlined with dots), and paths like `src/main.go:42:7` at that line, resolved against the shell's current directory. Quote paths that contain spaces.
+- **Knows when a program needs you** – when an agent CLI (Claude Code, Codex, …) finishes its turn or waits for approval, its tab gets an orange dot, the status bar says so, and a desktop notification appears if you are not looking at that terminal. Programs that ask are told when the terminal gains or loses focus. See [Agent CLIs](#agent-clis).
 - **Out-of-process** – a small Go sidecar (`termdockd`) owns the PTYs, the VT emulation and the scrollback, and sends only changed rows. Sublime's plugin host just paints.
 
 > Status: early. The sidecar and the plugin plumbing are covered by automated tests, and the plugin has been used in Sublime Text on macOS (see [Known gaps](#known-gaps)).
@@ -59,6 +60,18 @@ The plugin looks for `bin/termdockd-<os>-<arch>`, then `bin/termdockd`, then `te
 
 All shortcuts except the toggle only apply while the dock has focus. Everything is also in the command palette under `TermDock:`, including **Rename Terminal**, **Send Selection to Terminal** and **Open Scrollback in Buffer** (the whole scrollback as a normal, searchable buffer).
 
+## Agent CLIs
+
+TermDock reacts to the signals agent CLIs send when they finish a turn or need input: desktop notifications (OSC 9 and OSC 777, which carry a message) and the terminal bell. A tab you are not looking at gets an orange `●` until you switch to it, the status bar shows the message, and notifications also pop up on the desktop. `notifications` and `bell` in the settings choose `"desktop"`, `"status"` or `"none"` for each. Terminals also report focus in/out to programs that ask, so an agent can tell whether you are watching.
+
+Most agents only send these to terminals they recognise, so turn them on once:
+
+- **Claude Code**: in `~/.claude/settings.json` set `"preferredNotifChannel": "iterm2"` (a notification with a message) or `"terminal_bell"` (just the bell).
+- **Codex**: in `~/.codex/config.toml`, under `[tui]`, set `notifications = true` and `notification_method = "osc9"`.
+- **Anything else** that rings the bell when it is done is picked up the same way.
+
+Desktop notifications use `osascript` on macOS, `notify-send` on Linux (if installed) and a PowerShell toast on Windows. On macOS they appear under Script Editor in System Settings → Notifications, so allow notifications for it there if none show up.
+
 ## Configure
 
 **Preferences → Package Settings → TermDock** has Settings, Key Bindings, Select Theme… and Select Default Shell…. The same entries are in the command palette, and the terminal commands are under **Tools → TermDock**.
@@ -68,7 +81,7 @@ All shortcuts except the toggle only apply while the dock has focus. Everything 
 | Shells | `profiles`, `default_profile`, `start_directory`, `env` |
 | Tabs and lifecycle | `close_on_exit`, `confirm_close`, `hide_on_last_close`, `tab_title`, `tab_max_length`, `tab_close_button` |
 | Look | `theme`, `themes`, `theme_overrides`, `font_face`, `font_size`, `line_padding_top` / `_bottom`, `padding`, `block_caret`, `caret_style`, `bold_as_bright` |
-| Behaviour | `wheel_speed`, `mouse_reporting`, `open_links`, `copy_on_select`, `bell`, `passthrough_keys`, `scrollback_lines` |
+| Behaviour | `wheel_speed`, `mouse_reporting`, `open_links`, `copy_on_select`, `notifications`, `bell`, `passthrough_keys`, `scrollback_lines` |
 
 [`TermDock.sublime-settings`](TermDock.sublime-settings) documents each one. Changes apply as soon as you save. `passthrough_keys` hands keys back to Sublime (for example `["ctrl+p", "ctrl+b"]`) instead of sending them to the shell.
 

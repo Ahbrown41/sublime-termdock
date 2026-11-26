@@ -32,6 +32,8 @@ type request struct {
 	X      int    `json:"x,omitempty"`
 	Y      int    `json:"y,omitempty"`
 	Button string `json:"button,omitempty"`
+	// Focused is the new focus state for a "focus" request.
+	Focused bool `json:"focused,omitempty"`
 	// Scrollback is the maximum number of scrollback lines to keep.
 	Scrollback int `json:"scrollback,omitempty"`
 }
@@ -116,6 +118,8 @@ func (s *server) handle(req request) {
 		sess.wheel(req.Delta)
 	case "mouse":
 		sess.mouse(req.X, req.Y, req.Button, req.Mods)
+	case "focus":
+		sess.setFocus(req.Focused)
 	case "cwd":
 		s.out.emit(map[string]any{"ev": "cwd", "id": req.ID, "cwd": sess.cwd(), "asked": true})
 	case "refresh":

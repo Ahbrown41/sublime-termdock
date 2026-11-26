@@ -783,6 +783,74 @@ class PluginSmokeTest(unittest.TestCase):
         finally:
             del sub.cache_path
 
+    def test_attention(self):
+        td, conf = self.td, sys.modules["sublime"].conf
+        window = self.window = Window()
+        window.commands = td
+        window.run_command("termdock_toggle")
+        dock = td.dock_for(window)
+        view = window.panel
+        self.pump(lambda: "$" in view.text, "prompt")
+        first = dock.active
+        window.run_command("termdock_new", {"profile": "sh"})
+        self.pump(lambda: dock.active is not first and "$" in view.text, "second prompt")
+        second = dock.active
+        sent = []
+        real_notify, td._desktop_notify = td._desktop_notify, lambda t, b: sent.append((t, b))
+        listener = td.TermdockListener()
+
+        def strip():
+            return dock.phantoms.phantoms[0].content
+
+        try:
+            # a notification from a background tab marks it and notifies
+            first.send("text", text="printf '\\033]9;4;1;50\\007\\033]9;turn done\\007'\r")
+            self.pump(lambda: first.attention == "turn done", "notification")
+            self.assertEqual(sent, [("sh (TermDock)", "turn done")])
+            self.assertIn('class="alert"', strip())
+            # OSC 777 carries its own title
+            first.send("text", text="printf '\\033]777;notify;Codex;needs approval\\007'\r")
+            self.pump(lambda: first.attention == "needs approval", "OSC 777")
+            self.assertEqual(sent[-1], ("Codex (TermDock)", "needs approval"))
+
+            # looking at the tab clears the mark; focus reaches the program
+            dock.activate(first)
+            self.assertIsNone(first.attention)
+            self.assertNotIn('class="alert"', strip())
+            listener.on_activated(view)
+            self.assertTrue(dock.focused and first.focused and not second.focused)
+
+            # while it is in front of the user, a bell is not news
+            first.send("text", text="printf '\\a'; echo rang1\r")
+            self.pump(lambda: "rang1" in view.text.split("\n", 1)[1].replace("echo rang1", ""), "bell 1")
+            self.assertIsNone(first.attention)
+
+            # the panel loses focus: bells mark the tab, but no desktop popup
+            # unless "bell" asks for one
+            listener.on_deactivated(view)
+            self.assertFalse(first.focused)
+            first.send("text", text="printf '\\a'\r")
+            self.pump(lambda: first.attention == "bell", "bell 2")
+            self.assertEqual(len(sent), 2)
+            listener.on_activated(view)
+            self.assertIsNone(first.attention)
+
+            conf["bell"] = "none"
+            listener.on_deactivated(view)
+            first.send("text", text="printf '\\a'; echo rang3\r")
+            self.pump(lambda: view.text.count("rang3") >= 2, "bell 3")
+            self.assertIsNone(first.attention)
+            conf["notifications"] = "status"
+            first.send("text", text="printf '\\033]9;quiet\\007'\r")
+            self.pump(lambda: first.attention == "quiet", "status-only notification")
+            self.assertEqual(len(sent), 2)
+        finally:
+            td._desktop_notify = real_notify
+            conf.pop("bell", None)
+            conf.pop("notifications", None)
+            dock.close_all()
+            self.pump(lambda: not dock.sessions, "closed")
+
     def test_commands_and_events(self):
         td, sub = self.td, sys.modules["sublime"]
         td._docks.clear()
@@ -831,6 +899,10 @@ class PluginSmokeTest(unittest.TestCase):
         # BEL shows in the status bar
         self.type_line(view, r"printf '\007'")
         self.pump(lambda: any("bell" in m for m in statuses), "bell")
+        # the panel never had focus, so the tab is marked until it gets it
+        self.assertEqual(first.attention, "bell")
+        td.TermdockListener().on_activated(view)
+        self.assertIsNone(first.attention)
 
         # output in a background tab marks it with a dot until it is shown
         window.run_command("termdock_new", {"profile": "sh"})
