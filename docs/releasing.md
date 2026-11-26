@@ -29,6 +29,19 @@ Control downloads the one for the user's OS and CPU.
 To build the same packages locally: `make package VERSION=0.2.0` (output in
 `dist/`).
 
+## Release from your machine instead
+
+```bash
+make release VERSION=0.2.0
+```
+
+Needs the GitHub CLI, logged in (`gh auth login`). It checks that your tree is
+clean, that the branch is pushed, and that the release doesn't already exist.
+Then it runs the tests, builds the packages and creates `v0.2.0` on GitHub
+with the packages attached (`gh release create` makes the tag too). The
+Release workflow still starts for the new tag, but sees the release exists and
+stops.
+
 ## What is in a package
 
 `tools/package.py` zips everything git tracks except the Go sources, tests and

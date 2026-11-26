@@ -15,18 +15,35 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
+      # `make release` publishes from a laptop and pushes the tag itself;
+      # don't build that release a second time.
+      - name: Skip if already released
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $GITHUB_REF_NAME already exists; nothing to do."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@v4
+        if: steps.check.outputs.skip != 'true'
       - uses: actions/setup-go@v5
+        if: steps.check.outputs.skip != 'true'
         with:
           go-version-file: sidecar/go.mod
       - uses: actions/setup-python@v5
+        if: steps.check.outputs.skip != 'true'
         with:
           python-version: "3.8"
       - name: Test
+        if: steps.check.outputs.skip != 'true'
         run: make build test
       - name: Package
+        if: steps.check.outputs.skip != 'true'
         run: make package VERSION="${GITHUB_REF_NAME#v}"
       - name: Publish release
+        if: steps.check.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
