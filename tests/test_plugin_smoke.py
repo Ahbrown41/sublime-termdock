@@ -56,6 +56,9 @@ class Selection(list):
 class View(object):
     _next = 1
 
+    def erase_phantoms(self, key):
+        self.erased_phantoms.append(key)
+
     def __init__(self, window):
         self._id, View._next = View._next, View._next + 1
         self._window = window
@@ -67,6 +70,7 @@ class View(object):
         self._sel = Selection()
         self._viewport = (0.0, 0.0)
         self.phantom_sets = []
+        self.erased_phantoms = []
         self.commands = None
 
     def id(self):
@@ -361,6 +365,7 @@ class PluginSmokeTest(unittest.TestCase):
         # and from no generated colour schemes
         self.td._docks.clear()
         self.td._themes.clear()
+        self.td._panel_focus.clear()
         sys.modules["sublime"].seen_resources.clear()
         shutil.rmtree(os.path.join(_tmp, "User", "TermDock"), ignore_errors=True)
 
@@ -389,9 +394,9 @@ class PluginSmokeTest(unittest.TestCase):
         self.pump(lambda: "$" in view.text, "prompt")
         self.pump(lambda: view.settings().get("color_scheme") ==
                   "Packages/User/TermDock/auto.hidden-color-scheme", "colour scheme")
-        # no history yet: the tab strip line, then the 7 screen rows
+        # A trailing blank line follows the last screen row.
         self.assertEqual(view.text.split("\n")[0], " ")
-        self.assertEqual(view.text.count("\n"), 7)
+        self.assertEqual(view.text.count("\n"), 8)
 
         def strip_point():
             return dock.phantoms.phantoms[0].region.a
@@ -430,7 +435,7 @@ class PluginSmokeTest(unittest.TestCase):
         self.assertGreater(hist, 25)
         self.assertEqual(lines[hist], " ")                  # the strip line
         self.assertEqual(strip_row(), hist)                 # phantom moved with it
-        self.assertEqual(len(lines), hist + 1 + 7)
+        self.assertEqual(len(lines), hist + 1 + 7 + 1)
         self.assertEqual(len(dock.active.screen.history), hist)
         joined = "\n".join(lines[:hist])
         self.assertIn("red ok\n", joined)
@@ -727,7 +732,12 @@ class PluginSmokeTest(unittest.TestCase):
         self.assertIsNone(click(2, 1))
         self.type_line(view, r"printf '\033[?1049h\033[?1000h\033[?1006h'; cat -v")
         self.pump(lambda: dock.active.screen.mouse and dock.active.screen.alt, "mouse mode")
+        listener.on_deactivated(view)
+        window.focused = None
         self.assertEqual(click(2, 1), ("termdock_noop", {}))
+        self.assertIs(window.focused, view)
+        self.assertTrue(dock.focused and dock.active.focused)
+        self.assertTrue(td._panel_focus[window.id()])
         self.pump(lambda: "^[[<0;3;2M^[[<0;3;2m" in view.text, "click reported")
         self.assertEqual(click(4, 0, event={"button": 2, "modifier_keys": {"alt": True, "shift": True}}),
                          ("termdock_noop", {}))
@@ -753,6 +763,120 @@ class PluginSmokeTest(unittest.TestCase):
         window.run_command("termdock_close")
         self.pump(lambda: not dock.sessions, "last close")
 
+    def test_click_and_show_focus(self):
+        td = self.td
+        window = self.window = Window()
+        window.commands = td
+        window.run_command("termdock_toggle")
+        dock, view = td.dock_for(window), window.panel
+        self.pump(lambda: "$" in view.text, "prompt")
+        self.assertTrue(dock.focused and dock.active.focused)
+        self.assertTrue(td._panel_focus[window.id()])
+        listener = td.TermdockListener()
+
+        for extra in ({}, {"extend": True}, {"by": "words"}):
+            with self.subTest(extra=extra):
+                listener.on_deactivated(view)
+                self.assertFalse(td._panel_focus[window.id()])
+                window.focused = None
+                view.sel().clear()
+                view.sel().add(Region(1, 3))
+                args = {"event": {"x": 1, "y": 20}}
+                args.update(extra)
+                self.assertIsNone(listener.on_text_command(view, "drag_select", args))
+                self.assertIs(window.focused, view)
+                self.assertTrue(dock.focused and dock.active.focused)
+                self.assertEqual((view.sel()[0].a, view.sel()[0].b), (1, 3))
+
+        self.type_line(view, "echo focused-input")
+        self.pump(lambda: "\nfocused-input\n" in view.text, "input after selection")
+        self.assertTrue(all(region.empty() for region in view.sel()))
+        window.run_command("termdock_toggle")
+        self.assertFalse(dock.visible() or dock.focused or dock.active.focused)
+        self.assertFalse(td._panel_focus[window.id()])
+        window.focused = None
+        dock.show(focus=False)
+        self.assertIsNone(window.focused)
+        self.assertFalse(dock.focused)
+        dock.show()
+        self.assertIs(window.focused, view)
+        self.assertTrue(dock.focused and dock.active.focused)
+        listener.on_pre_close_window(window)
+        self.assertNotIn(window.id(), td._panel_focus)
+
+    def test_new_dock_clears_stale_tab_phantoms(self):
+        td = self.td
+        window = self.window = Window()
+        window.commands = td
+        dock = td.dock_for(window)
+        self.assertEqual(dock.view.erased_phantoms, ["termdock_tabs"])
+
+    def test_caret_returns_to_terminal_cursor_after_click(self):
+        td = self.td
+        window = self.window = Window()
+        window.commands = td
+        dock = td.dock_for(window)
+        session = td.Session(dock, {"name": "test", "cmd": ["sh"]})
+        dock.sessions.append(session)
+        dock.activate(session)
+        window.active_panel = lambda: td.PANEL_ID
+        session.screen.apply({"n": 3, "cur": {"x": 2, "y": 1, "vis": True},
+                              "rows": [{"y": 0, "t": "one"}, {"y": 1, "t": "$ "}]})
+        dock.paint(None)
+        want = dock.view.text_point(dock.strip_line + 2, 0) + 2
+        sel = dock.view.sel()
+        sel.clear()
+        sel.add(td.sublime.Region(1, 1))      # a click elsewhere
+        td.TermdockListener().on_selection_modified(dock.view)
+        self.assertEqual([(r.a, r.b) for r in sel], [(want, want)])
+        sel.clear()
+        sel.add(td.sublime.Region(1, 3))      # a selection to copy stays
+        td.TermdockListener().on_selection_modified(dock.view)
+        self.assertEqual([(r.a, r.b) for r in sel], [(1, 3)])
+
+    def test_background_fills_only_gaps_between_coloured_runs(self):
+        td = self.td
+        window = self.window = Window()
+        window.commands = td
+        dock = td.dock_for(window)
+        session = td.Session(dock, {"name": "test", "cmd": ["sh"]})
+        dock.sessions.append(session)
+        dock.activate(session)
+        delta = session.screen.apply({"n": 2, "rows": [
+            {"y": 0, "t": "ab colored cd", "r": [[3, 7, "1", "", 0]]},
+            {"y": 1, "t": "plain"},
+        ]})
+        dock.paint(None)
+        spans = []
+        for key, (regions, scope, _) in dock.view.regions.items():
+            if scope == td.styles.BACKGROUND_SCOPE:
+                spans += [(r.begin(), r.end()) for r in regions]
+        base = dock.view.text_point(dock.strip_line + 1, 0)
+        self.assertIn((base, base + 3), spans)
+        self.assertIn((base + 10, base + 14), spans)   # includes the line break
+        self.assertIn((0, 2), spans)                    # the tab strip line
+        for begin, end in spans:
+            self.assertFalse(begin < base + 10 and end > base + 3 and (begin, end) != (base, base + 3))
+        self.assertTrue(delta is not None)
+
+    def test_caret_follows_cursor_even_past_blanks_and_at_startup(self):
+        td = self.td
+        window = self.window = Window()
+        window.commands = td
+        dock = td.dock_for(window)
+        session = td.Session(dock, {"name": "test", "cmd": ["sh"]})
+        dock.sessions.append(session)
+        dock.activate(session)
+        session.screen.apply({"n": 2, "cur": {"x": 4, "y": 0, "vis": True}, "rows": [{"y": 0, "t": "$"}]})
+        dock.paint(None)
+        base = dock.view.text_point(dock.strip_line + 1, 0)
+        self.assertEqual([(r.begin(), r.end()) for r in dock.view.sel()], [(base + 4, base + 4)])
+        session.screen.cursor = None
+        dock.place_cursor(force=True)
+        self.assertEqual(len(dock.view.sel()), 0)   # hidden by the program: no stray caret
+        session.screen.rows[0] = ("", [])
+        dock.place_cursor(force=True)
+        self.assertEqual([(r.begin(), r.end()) for r in dock.view.sel()], [(base, base)])
 
     def test_sidecar_lookup_for_installed_packages(self):
         import zipfile
@@ -896,10 +1020,10 @@ class PluginSmokeTest(unittest.TestCase):
         done("   ")
         self.assertEqual(first.label(), "my title")
 
-        # BEL shows in the status bar
+        # BEL shows in the status bar while the panel is unfocused.
+        td.TermdockListener().on_deactivated(view)
         self.type_line(view, r"printf '\007'")
         self.pump(lambda: any("bell" in m for m in statuses), "bell")
-        # the panel never had focus, so the tab is marked until it gets it
         self.assertEqual(first.attention, "bell")
         td.TermdockListener().on_activated(view)
         self.assertIsNone(first.attention)

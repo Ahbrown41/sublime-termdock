@@ -58,6 +58,28 @@ class StylesTest(unittest.TestCase):
         self.assertEqual(rules[inv.scope()]["background"], "#102030")
         self.assertNotEqual(st.scope(), inv.scope())
 
+    def test_panel_tint_replaces_background(self):
+        palette = styles.palette_from_style({"background": "#2d2a2e"})
+        styles.apply_tint(palette, "#3a3d4b")
+        self.assertEqual(palette.background, (0x3a, 0x3d, 0x4b))
+        styles.apply_tint(palette, None)
+        self.assertEqual(palette.background, (0x3a, 0x3d, 0x4b))
+        half = styles.palette_from_style({"background": "#000000"})
+        styles.apply_tint(half, "#ffffff80")
+        self.assertEqual(half.background, (128, 128, 128))
+
+    def test_scheme_canvas_matches_default_run_background(self):
+        for background in ("#273136", "#ffffff"):
+            with self.subTest(background=background):
+                palette = styles.palette_from_theme({"background": background})
+                run = styles.resolve("1", "", 0, palette)
+                doc = styles.scheme("t", palette, [run])
+                rules = {rule["scope"]: rule for rule in doc["rules"]}
+                canvas = rules[styles.BACKGROUND_SCOPE]
+                self.assertEqual(canvas["background"], rules[run.scope()]["background"])
+                self.assertEqual(canvas["foreground"], doc["globals"]["foreground"])
+                self.assertNotEqual(canvas["background"], doc["globals"]["background"])
+
     def test_auto_palette_follows_scheme(self):
         style = {
             "background": "#272822", "foreground": "#f8f8f2", "caret": "#f8f8f0",

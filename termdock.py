@@ -333,6 +333,23 @@ def _editor_style(window, panel):
             panel.settings().set("color_scheme", current)
 
 
+def _panel_tint():
+    """The active UI theme's color_scheme_tint for output panels, or None."""
+    name = sublime.load_settings("Preferences.sublime-settings").get("theme")
+    if not isinstance(name, str) or name == "auto":
+        return None
+    for resource in sublime.find_resources(os.path.basename(name)):
+        try:
+            rules = sublime.decode_value(sublime.load_resource(resource))
+        except (ValueError, OSError):
+            continue
+        for rule in rules if isinstance(rules, list) else []:
+            if (isinstance(rule, dict) and rule.get("class") == "text_output_control"
+                    and not rule.get("settings") and rule.get("color_scheme_tint")):
+                return rule["color_scheme_tint"]
+    return None
+
+
 def theme_for(name, window, panel):
     """Return the Theme called name, with its palette up to date."""
     configured = settings().get("themes") or {}
@@ -343,6 +360,7 @@ def theme_for(name, window, panel):
         theme = _themes[name] = Theme(name)
     if name == "auto":
         palette = styles.palette_from_style(_editor_style(window, panel))
+        styles.apply_tint(palette, _panel_tint())
     else:
         palette = styles.palette_from_theme(configured[name])
     styles.apply_overrides(palette, option("theme_overrides", {}, window))
@@ -449,7 +467,11 @@ class Dock(object):
         self.still = 0
         self.live_hint = None      # (line, content) of the "back to live" annotation
         self.focused = False       # the dock view has keyboard focus
+        self.restoring = False
         self.view = self._make_view()
+        # The panel outlives a plugin reload and a new PhantomSet does not know
+        # the old one's phantoms, so drop them or the strip would be drawn twice.
+        self.view.erase_phantoms("termdock_tabs")
         self.phantoms = sublime.PhantomSet(self.view, "termdock_tabs")
         self.polling = False
 
@@ -597,7 +619,7 @@ class Dock(object):
             self.update_live_hint()
         elif href in ("prev", "next"):
             self.cycle(-1 if href == "prev" else 1)
-        self.window.focus_view(self.view)
+        self.focus()
 
     def visible(self):
         return self.window.active_panel() == PANEL_ID
@@ -609,11 +631,17 @@ class Dock(object):
     def set_focused(self, focused):
         """The dock view gained or lost keyboard focus."""
         self.focused = focused
+        _panel_focus[self.window.id()] = focused
         if focused and self.active is not None and self.active.attention:
             self.active.attention = None
             self.draw_tabs()
             self.update_live_hint()
         self._send_focus()
+
+    def focus(self):
+        if self.visible():
+            self.window.focus_view(self.view)
+            self.set_focused(True)
 
     def _send_focus(self):
         # Programs that ask for focus events (mode 1004) learn when their
@@ -627,13 +655,15 @@ class Dock(object):
     def show(self, focus=True):
         self.window.run_command("show_panel", {"panel": PANEL_ID})
         if focus:
-            self.window.focus_view(self.view)
+            self.focus()
         self._start_polling()
+        self.place_cursor()
         # The panel has no size until it is laid out; measure once it is.
         sublime.set_timeout(self.check_size, 50)
         sublime.set_timeout(self.follow, 50)
 
     def hide(self):
+        self.set_focused(False)
         self.window.run_command("hide_panel", {"panel": PANEL_ID})
         active = self.window.active_view()
         if active is not None:
@@ -846,7 +876,7 @@ class Dock(object):
             # alone: refocusing the panel would close the picker immediately.
             sublime.set_timeout(lambda: self.window.run_command("termdock_new"), 0)
             return
-        self.window.focus_view(self.view)
+        self.focus()
 
     def paint(self, delta):
         """Draw the active session. delta says what a frame changed; None
@@ -869,6 +899,15 @@ class Dock(object):
             changed = range(len(screen.rows)) if delta.rows is None else delta.rows
             rows = [[y, screen.rows[y][0]] for y in changed if y < len(screen.rows)]
 
+        # The caret sits at the terminal cursor even past trailing blanks, so
+        # that row must be at least that wide.
+        cursor = screen.cursor
+        if cursor is not None and cursor[1] < len(screen.rows):
+            text = screen.rows[cursor[1]][0]
+            if len(text) < cursor[0]:
+                rows = [row for row in rows if row[0] != cursor[1]]
+                rows.append([cursor[1], text.ljust(cursor[0])])
+
         y_before = view.viewport_position()[1]
         view.run_command("termdock_apply", {
             "reset": full,
@@ -879,7 +918,6 @@ class Dock(object):
             "n": len(screen.rows),
         })
         self.history_lines = before + len(history) - trimmed
-
         if full:
             for keys in self.history_keys.values():
                 for key in keys:
@@ -940,16 +978,18 @@ class Dock(object):
         blocks = {}   # block -> (fills, underlines)
         link_blocks = {}  # block -> link regions
         first_line = FIRST_HISTORY_LINE + (first_abs - screen.history_base)
-        for i, (_, runs) in enumerate(lines):
+        for i, (text, runs) in enumerate(lines):
             spans = screen.history_links.get(first_abs + i)
-            if not runs and not spans:
-                continue
             base = view.text_point(first_line + i, 0)
             block = (first_abs + i) // HISTORY_BLOCK
             if spans:
                 link_blocks.setdefault(block, []).extend(_link_regions(base, spans))
             fills, underlines = blocks.setdefault(block, ({}, {}))
-            for start, length, style in self._styles_for(runs, cache):
+            styled = self._styles_for(runs, cache)
+            gaps = _gap_regions(base, len(text), styled)
+            if gaps:
+                fills.setdefault(styles.BACKGROUND_SCOPE, []).extend(gaps)
+            for start, length, style in styled:
                 scope = style.scope()
                 used[scope] = style
                 region = sublime.Region(base + start, base + start + length)
@@ -989,14 +1029,19 @@ class Dock(object):
         cache, used = {}, {}
         fills, underlines, link_regions = {}, {}, []
         first = self.strip_line + 1
-        for y, (_, runs) in enumerate(screen.rows):
+        strip = view.text_point(self.strip_line, 0)
+        if self.active is not None:
+            fills[styles.BACKGROUND_SCOPE] = [sublime.Region(strip, strip + 2)]
+        for y, (text, runs) in enumerate(screen.rows):
             spans = screen.row_links[y] if y < len(screen.row_links) else None
-            if not runs and not spans:
-                continue
             base = view.text_point(first + y, 0)
             if spans:
                 link_regions.extend(_link_regions(base, spans))
-            for start, length, style in self._styles_for(runs, cache):
+            styled = self._styles_for(runs, cache)
+            gaps = _gap_regions(base, len(text), styled)
+            if gaps:
+                fills.setdefault(styles.BACKGROUND_SCOPE, []).extend(gaps)
+            for start, length, style in styled:
                 scope = style.scope()
                 used[scope] = style
                 region = sublime.Region(base + start, base + start + length)
@@ -1012,17 +1057,45 @@ class Dock(object):
             view.erase_regions(stale)
         self.region_keys = keys
 
+    def cursor_point(self):
+        """Buffer point of the terminal cursor, or None when it is hidden."""
+        screen = self.active.screen if self.active else None
+        if screen is None:
+            return None
+        cursor = screen.cursor
+        if cursor is None:
+            # Programs that draw their own cursor hide the terminal's, and the
+            # caret must not wander to some other row. Before any output has
+            # arrived, show it at the start of the screen.
+            if any(text.strip() for text, _ in screen.rows):
+                return None
+            cursor = (0, 0)
+        line = self.view.line(self.view.text_point(self.strip_line + 1 + cursor[1], 0))
+        return min(line.begin() + cursor[0], line.end())
+
     def place_cursor(self, force=False):
         """Put Sublime's caret on the terminal cursor, unless the user has a
         selection going (so copy still works)."""
         selection = self.view.sel()
         if not force and any(not region.empty() for region in selection):
             return
+        point = self.cursor_point()
+        if len(selection) == 1 and selection[0] == sublime.Region(point, point):
+            return
         selection.clear()
-        cursor = self.active.screen.cursor if self.active else None
-        if cursor is not None:
-            point = self.view.text_point(self.strip_line + 1 + cursor[1], 0) + cursor[0]
+        if point is not None:
             selection.add(sublime.Region(point, point))
+
+    def restore_caret(self):
+        """A click or an edit moved the caret off the terminal cursor: put it
+        back, as a terminal never lets the cursor wander. A selection made to
+        copy text is left alone."""
+        if not self.restoring and self.visible():
+            self.restoring = True
+            try:
+                self.place_cursor()
+            finally:
+                self.restoring = False
 
     def cell_at(self, event):
         """Screen cell (col, row) under a mouse event, or None when the event
@@ -1068,7 +1141,7 @@ class TermdockApplyCommand(sublime_plugin.TextCommand):
     """Internal: edit the panel buffer for one frame.
 
     Buffer lines: the history, the tab strip line (a single space), and
-    the n screen rows.
+    the n screen rows, and a trailing blank line to fill the last row's background.
     """
 
     def run(self, edit, reset, history_lines, history, trim, rows, n):
@@ -1091,12 +1164,12 @@ class TermdockApplyCommand(sublime_plugin.TextCommand):
                 view.erase(edit, sublime.Region(first, view.text_point(FIRST_HISTORY_LINE + trim, 0)))
                 history_lines -= trim
             first_row = FIRST_HISTORY_LINE + history_lines + 1
-            want = first_row + n
+            want = first_row + n + 1
             have = view.rowcol(view.size())[0] + 1
             if have < want:
                 view.insert(edit, view.size(), "\n" * (want - have))
             elif have > want:
-                end = view.line(view.text_point(want - 1, 0)).end()
+                end = view.text_point(want - 1, 0)
                 view.erase(edit, sublime.Region(end, view.size()))
             for y, text in rows:
                 line = view.line(view.text_point(first_row + y, 0))
@@ -1170,7 +1243,7 @@ class TermdockRenameCommand(sublime_plugin.WindowCommand):
         def done(name):
             session.name = name.strip() or None
             dock.draw_tabs()
-            self.window.focus_view(dock.view)
+            dock.focus()
 
         self.window.show_input_panel("Tab name:", session.label(), done, None, None)
 
@@ -1305,6 +1378,19 @@ def _hyperlink_at(session, line, col):
     return None
 
 
+def _gap_regions(base, length, styled):
+    """Regions covering the cells of a line that no styled run covers, plus its
+    line break (which carries the fill to the panel's edge), so the background
+    can be painted without overlapping the coloured runs."""
+    out, pos = [], 0
+    for start, run_length, _ in sorted(styled, key=lambda item: item[0]):
+        if start > pos:
+            out.append(sublime.Region(base + pos, base + start))
+        pos = max(pos, start + run_length)
+    out.append(sublime.Region(base + pos, base + length + 1))
+    return out
+
+
 def _link_regions(base, spans):
     return [sublime.Region(base + start, base + start + length) for start, length, _ in spans]
 
@@ -1390,7 +1476,7 @@ class TermdockListener(sublime_plugin.EventListener):
         window = view.window()
         if window is not None and view.settings().get("termdock_view"):
             dock = _docks.get(window.id())
-            if dock is not None and dock.focused:
+            if dock is not None:
                 dock.set_focused(False)
 
     def on_query_context(self, view, key, operator, operand, match_all):
@@ -1410,11 +1496,20 @@ class TermdockListener(sublime_plugin.EventListener):
             if event and option("open_links", True) and _open_at(view, event):
                 return ("termdock_noop", {})
             return None
+        dock = dock_for(view.window(), create=False)
+        if dock is not None:
+            dock.focus()
         # A plain click goes to a program that asked for the mouse (vim,
         # htop, tmux). Shift+click still selects text, as in other terminals.
         if not args.get("extend") and _send_click(view, args):
             return ("termdock_noop", {})
         return None
+
+    def on_selection_modified(self, view):
+        if view.settings().get("termdock_view"):
+            dock = dock_for(view.window(), create=False)
+            if dock is not None:
+                dock.restore_caret()
 
     def on_selection_modified_async(self, view):
         if not view.settings().get("termdock_view") or not option("copy_on_select", False):
@@ -1425,9 +1520,9 @@ class TermdockListener(sublime_plugin.EventListener):
 
     def on_pre_close_window(self, window):
         dock = _docks.pop(window.id(), None)
-        _panel_focus.pop(window.id(), None)
         if dock:
             dock.close_all()
+        _panel_focus.pop(window.id(), None)
 
 
 # --------------------------------------------------------------------------
@@ -1452,6 +1547,7 @@ def plugin_unloaded():
     for dock in list(_docks.values()):
         dock.close_all()
     _docks.clear()
+    _panel_focus.clear()
     if _sidecar is not None:
         _sidecar.stop()
         _sidecar = None

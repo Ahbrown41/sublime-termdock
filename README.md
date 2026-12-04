@@ -117,7 +117,6 @@ The panel buffer is the history, then the tab strip line, then the live screen r
 ## Known gaps
 
 - **Tested mostly against a fake.** `tests/test_plugin_smoke.py` drives the plugin against a fake of the Sublime API plus the real sidecar, which checks the plumbing but not how Sublime actually draws. It has been run for real on macOS. On Windows, CI runs the sidecar against a real ConPTY, but the plugin has not been used in Sublime there.
-- **UI themes that tint the bottom panel** make coloured text show on boxes of the editor's background colour. Set `"theme_overrides": { "background": "<the panel colour>" }`; Sublime gives plugins no way to read it.
 - **The tab strip sits at the top of the live screen**, so it scrolls out of view when you scroll back through history. An annotation on the top line stands in for it (tab name, ‹ › to switch, ↓ live), and typing or `shift+end` also brings you back.
 - **History is not re-wrapped** when the panel is resized.
 - **Bold / italic** depend on Sublime honouring `font_style` for region scopes; bold falls back to the bright colour (`bold_as_bright`). Strikethrough and blink are not drawn.

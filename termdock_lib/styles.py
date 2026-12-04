@@ -14,6 +14,8 @@ ATTR_CONCEAL = 64
 ATTR_STRIKE = 128
 ATTR_UNDERLINE = 256
 
+BACKGROUND_SCOPE = "termdock.background"
+
 _HEX = re.compile(r"^#([0-9a-fA-F]{6})([0-9a-fA-F]{2})?$")
 _HEX3 = re.compile(r"^#([0-9a-fA-F])([0-9a-fA-F])([0-9a-fA-F])$")
 _RGB = re.compile(r"^rgba?\(\s*(\d+)[\s,]+(\d+)[\s,]+(\d+)")
@@ -154,6 +156,17 @@ def palette_from_style(style):
     )
 
 
+def apply_tint(palette, tint):
+    """Mix the UI theme's output-panel tint (color_scheme_tint) into the
+    background, since Sublime tints the panel but not the region fills."""
+    colour = parse_color(tint)
+    if colour:
+        match = _HEX.match(tint.strip())
+        alpha = int(match.group(2), 16) / 255.0 if match and match.group(2) else 1.0
+        palette.background = blend(palette.background, colour, alpha)
+    return palette
+
+
 def apply_overrides(palette, overrides):
     """Apply user colour overrides on top of any palette (including "auto").
 
@@ -236,7 +249,11 @@ def resolve(fg, bg, attrs, palette, bold_as_bright=True):
 def scheme(name, palette, styles):
     """Build the .sublime-color-scheme document for a palette and its styles."""
     bg = palette.background
-    rules = []
+    rules = [{
+        "scope": BACKGROUND_SCOPE,
+        "foreground": to_hex(palette.foreground),
+        "background": to_hex(nudge(bg)),
+    }]
     for st in sorted(styles, key=lambda s: s.scope()):
         rule = {
             "scope": st.scope(),
