@@ -135,7 +135,7 @@ def palette_from_style(style):
 
     # "Bright" variants push each accent towards the foreground.
     def bright(c):
-        return blend(c, fg, 0.3)
+        return blend(c, fg, 0.12)
 
     if dark:
         black, white = blend(bg, fg, 0.12), blend(fg, bg, 0.15)
