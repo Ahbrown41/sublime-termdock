@@ -5,11 +5,12 @@ A tabbed terminal dock for Sublime Text 4.
 - **Tabs inside the terminal panel** – a tab strip at the top of the bottom panel, separate from your file tabs. Click to switch, `×` to close, `+` for a new terminal, `▾` to pick a shell.
 - **Shell profiles** – bash, zsh, fish, PowerShell, cmd, Git Bash, WSL, or anything else you add (command, args, env, start directory, theme).
 - **Follows your Sublime colour scheme** – the default `auto` theme takes background, text, caret, selection and the ANSI palette from the active scheme and updates when you switch. Fixed themes (Dracula, Solarized Dark, One Light, or your own) can be set globally or per profile.
-- **Colour** – 16 / 256 / truecolor, reverse, faint, underline.
+- **Colour** – 16 / 256 / truecolor, reverse, faint, underline. The background matches the panel even when your UI theme tints output panels (TermDock reads the theme's `color_scheme_tint`).
+- **Terminal-style caret** – the block caret always sits on the terminal's cursor, including after a click, and selecting text to copy still works. Clicking the terminal gives it keyboard focus.
 - **Smooth scrollback** – the history lives in the panel itself, so the wheel / trackpad scrolls it with Sublime's own scrolling. While you are scrolled back, a small annotation at the top of the panel shows the tab and a link back to the live screen. In full-screen programs (less, vim) the wheel sends arrow keys.
 - **Mouse in terminal programs** – clicks and the wheel go to programs that ask for the mouse (vim with `set mouse=a`, htop, tmux). Hold shift to select text instead.
 - **Clickable output** – cmd+click (ctrl+click on Windows / Linux) opens URLs, OSC 8 hyperlinks (`ls --hyperlink`, gcc, ripgrep; underlined with dots), and paths like `src/main.go:42:7` at that line, resolved against the shell's current directory. Quote paths that contain spaces.
-- **Knows when a program needs you** – when an agent CLI (Claude Code, Codex, …) finishes its turn or waits for approval, its tab gets an orange dot, the status bar says so, and a desktop notification appears if you are not looking at that terminal. Programs that ask are told when the terminal gains or loses focus. See [Agent CLIs](#agent-clis).
+- **Knows when a program needs you** – when an agent CLI (Copilot CLI, Claude Code, Codex, …) finishes its turn or waits for approval, its tab gets an orange dot, the status bar says so, and a desktop notification appears if you are not looking at that terminal. Programs that ask are told when the terminal gains or loses focus. See [Agent CLIs](#agent-clis), which also has a one-step setup.
 - **Out-of-process** – a small Go sidecar (`termdockd`) owns the PTYs, the VT emulation and the scrollback, and sends only changed rows. Sublime's plugin host just paints.
 
 > Status: early. The sidecar and the plugin plumbing are covered by automated tests, and the plugin has been used in Sublime Text on macOS (see [Known gaps](#known-gaps)).
@@ -66,11 +67,11 @@ TermDock reacts to the signals agent CLIs send when they finish a turn or need i
 
 To set up Copilot CLI, Claude Code and Codex in one go, run **TermDock: Set Up Agent CLI Notifications** from the command palette, or `make agents` in the package folder. It adds only the keys below to each tool's config (a `.termdock-backup` copy is kept), leaves everything else alone, and skips a JSON file that has comments. Restart the agents afterwards.
 
-Most agents only send these to terminals they recognise, so turn them on once:
+Most agents only send these to terminals they recognise, so they need turning on once. By hand:
 
+- **GitHub Copilot CLI**: set `"notifications": true`, `"terminalNotifications": true` and `"beep": true` in `~/.copilot/settings.json` (or `/settings notifications on`, etc. inside Copilot).
 - **Claude Code**: in `~/.claude/settings.json` set `"preferredNotifChannel": "iterm2"` (a notification with a message) or `"terminal_bell"` (just the bell).
 - **Codex**: in `~/.codex/config.toml`, under `[tui]`, set `notifications = true` and `notification_method = "osc9"`.
-- **GitHub Copilot CLI**: set `"notifications": true`, `"terminalNotifications": true` and `"beep": true` in `~/.copilot/settings.json` (or `/settings notifications on`, etc. inside Copilot).
 - **Anything else** that rings the bell when it is done is picked up the same way.
 
 Desktop notifications use `osascript` on macOS, `notify-send` on Linux (if installed) and a PowerShell toast on Windows. On macOS they appear under Script Editor in System Settings → Notifications, so allow notifications for it there if none show up.
@@ -119,8 +120,10 @@ The panel buffer is the history, then the tab strip line, then the live screen r
 
 ## Known gaps
 
-- **Tested mostly against a fake.** `tests/test_plugin_smoke.py` drives the plugin against a fake of the Sublime API plus the real sidecar, which checks the plumbing but not how Sublime actually draws. It has been run for real on macOS. On Windows, CI runs the sidecar against a real ConPTY, but the plugin has not been used in Sublime there.
+- **Tested mostly against a fake.** `tests/test_plugin_smoke.py` drives the plugin against a fake of the Sublime API plus the real sidecar, which checks the plumbing but not how Sublime actually draws, so colours, backgrounds and the caret have only been checked by eye on macOS. On Windows, CI runs the sidecar against a real ConPTY, but the plugin has not been used in Sublime there.
 - **The tab strip sits at the top of the live screen**, so it scrolls out of view when you scroll back through history. An annotation on the top line stands in for it (tab name, ‹ › to switch, ↓ live), and typing or `shift+end` also brings you back.
+- **Tinted panels are matched by calculation.** Sublime gives plugins no way to read the colour a UI theme tints the panel with, so TermDock reads `color_scheme_tint` from the active `.sublime-theme` file and mixes it into the background. If the text background still differs from the panel (a theme that tints conditionally, or "auto" themes), set `theme_overrides.background` to the panel's colour. The blank line below the live screen is not filled.
+- **No caret while a program hides the cursor.** Full-screen programs that draw their own cursor (Copilot CLI) hide the terminal's, so no caret is shown rather than a misplaced one.
 - **History is not re-wrapped** when the panel is resized.
 - **Bold / italic** depend on Sublime honouring `font_style` for region scopes; bold falls back to the bright colour (`bold_as_bright`). Strikethrough and blink are not drawn.
 - **Mouse reporting is clicks and wheel only.** Sublime tells plugins about the press of a click but not the release or drags, so a click is sent as press + release and dragging (selecting in vim, resizing tmux panes) does not reach the program.
@@ -133,6 +136,6 @@ The panel buffer is the history, then the tab strip line, then the live screen r
 make test
 ```
 
-runs `go vet`, the sidecar tests under the race detector, and the Python tests: unit tests for the screen model, links and styles, and a smoke test that drives the plugin against a fake Sublime API and the real sidecar. CI runs them on Linux and macOS, and runs the sidecar against a real ConPTY on Windows. `make keymaps` regenerates the keymap files from `tools/gen_keymaps.py`.
+runs `go vet`, the sidecar tests under the race detector, and the Python tests: unit tests for the screen model, links and styles, and a smoke test that drives the plugin against a fake Sublime API and the real sidecar. CI runs them on Linux and macOS, and runs the sidecar against a real ConPTY on Windows. `make keymaps` regenerates the keymap files from `tools/gen_keymaps.py`, and `make agents` sets up agent CLI notifications (see [Agent CLIs](#agent-clis)). `make release VERSION=x.y.z` publishes a release from this machine (needs `gh` logged in or `GITHUB_TOKEN`).
 
 Bulk output throughput is tracked by `BenchmarkEmulatorLines` in `sidecar/`. Two upstream modules are carried with small performance patches under [`sidecar/third_party`](sidecar/third_party/README.md).
