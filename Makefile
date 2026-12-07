@@ -4,7 +4,7 @@ VERSION ?= 0.1.0-dev
 LDFLAGS := -s -w -X main.version=$(VERSION)
 TARGETS := linux-amd64 linux-arm64 darwin-amd64 darwin-arm64 windows-amd64 windows-arm64
 
-.PHONY: build dist package release test keymaps
+.PHONY: build dist package release test keymaps agents
 
 build:
 	cd sidecar && $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o ../bin/termdockd$(shell $(GO) env GOEXE) .
@@ -45,3 +45,7 @@ test:
 
 keymaps:
 	python3 tools/gen_keymaps.py
+
+# Turn on the Copilot CLI settings (notifications, bell) that TermDock listens for.
+agents:
+	python3 tools/setup_agents.py

@@ -4,15 +4,69 @@ The client test runs the real sidecar if it has been built (make build).
 """
 
 import os
+import json
 import queue
 import sys
+import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from termdock_lib import links, styles  # noqa: E402
+from termdock_lib import agents, links, styles  # noqa: E402
 from termdock_lib.client import Screen, Sidecar  # noqa: E402
+
+
+class AgentsTest(unittest.TestCase):
+    def test_setup_copilot_merges_and_backs_up(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, ".copilot", "settings.json")
+            _, changed = agents.setup_copilot(path)           # creates the file
+            self.assertEqual(changed, agents.COPILOT_SETTINGS)
+            with open(path) as handle:
+                data = json.load(handle)
+            data.update({"model": "x", "beep": False})
+            with open(path, "w") as handle:
+                json.dump(data, handle)
+            _, changed = agents.setup_copilot(path)
+            self.assertEqual(changed, {"beep": True})
+            with open(path) as handle:
+                merged = json.load(handle)
+            self.assertEqual(merged["model"], "x")            # other keys kept
+            self.assertTrue(os.path.exists(path + ".termdock-backup"))
+            self.assertEqual(agents.setup_copilot(path)[1], {})  # idempotent
+
+    def test_setup_codex_edits_tui_table_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "config.toml")
+            with open(path, "w") as handle:
+                handle.write('model = "x"\n\n[tui]\nnotifications = false\n\n[other]\nnotification_method = "keep"\n')
+            _, changed = agents.setup_codex(path)
+            self.assertEqual(set(changed), {"notifications", "notification_method"})
+            with open(path) as handle:
+                text = handle.read()
+            self.assertIn('[tui]\nnotifications = true\nnotification_method = "osc9"\n', text)
+            self.assertIn('[other]\nnotification_method = "keep"', text)
+            self.assertEqual(agents.setup_codex(path)[1], {})
+            fresh = os.path.join(tmp, "new", "config.toml")
+            agents.setup_codex(fresh)
+            with open(fresh) as handle:
+                self.assertEqual(handle.read(), '[tui]\nnotifications = true\nnotification_method = "osc9"\n')
+
+    def test_setup_claude_sets_channel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "settings.json")
+            self.assertEqual(agents.setup_claude(path)[1], agents.CLAUDE_SETTINGS)
+
+    def test_setup_copilot_refuses_commented_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "settings.json")
+            with open(path, "w") as handle:
+                handle.write('// mine\n{"model": "x"}\n')
+            with self.assertRaises(ValueError):
+                agents.setup_copilot(path)
+            with open(path) as handle:
+                self.assertIn("// mine", handle.read())
 
 
 class StylesTest(unittest.TestCase):

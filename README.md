@@ -64,10 +64,13 @@ All shortcuts except the toggle only apply while the dock has focus. Everything 
 
 TermDock reacts to the signals agent CLIs send when they finish a turn or need input: desktop notifications (OSC 9 and OSC 777, which carry a message) and the terminal bell. A tab you are not looking at gets an orange `●` until you switch to it, the status bar shows the message, and notifications also pop up on the desktop. `notifications` and `bell` in the settings choose `"desktop"`, `"status"` or `"none"` for each. Terminals also report focus in/out to programs that ask, so an agent can tell whether you are watching.
 
+To set up Copilot CLI, Claude Code and Codex in one go, run **TermDock: Set Up Agent CLI Notifications** from the command palette, or `make agents` in the package folder. It adds only the keys below to each tool's config (a `.termdock-backup` copy is kept), leaves everything else alone, and skips a JSON file that has comments. Restart the agents afterwards.
+
 Most agents only send these to terminals they recognise, so turn them on once:
 
 - **Claude Code**: in `~/.claude/settings.json` set `"preferredNotifChannel": "iterm2"` (a notification with a message) or `"terminal_bell"` (just the bell).
 - **Codex**: in `~/.codex/config.toml`, under `[tui]`, set `notifications = true` and `notification_method = "osc9"`.
+- **GitHub Copilot CLI**: set `"notifications": true`, `"terminalNotifications": true` and `"beep": true` in `~/.copilot/settings.json` (or `/settings notifications on`, etc. inside Copilot).
 - **Anything else** that rings the bell when it is done is picked up the same way.
 
 Desktop notifications use `osascript` on macOS, `notify-send` on Linux (if installed) and a PowerShell toast on Windows. On macOS they appear under Script Editor in System Settings → Notifications, so allow notifications for it there if none show up.

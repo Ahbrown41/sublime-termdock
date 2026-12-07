@@ -10,6 +10,7 @@
 	{ "caption": "TermDock: Send Selection to Terminal", "command": "termdock_send_selection" },
 	{ "caption": "TermDock: Select Theme", "command": "termdock_select_theme" },
 	{ "caption": "TermDock: Select Default Shell", "command": "termdock_select_default_shell" },
+	{ "caption": "TermDock: Set Up Agent CLI Notifications", "command": "termdock_setup_agents" },
 	{
 		"caption": "Preferences: TermDock Key Bindings",
 		"command": "edit_settings",

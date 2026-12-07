@@ -18,7 +18,7 @@ import sublime_plugin
 
 import webbrowser
 
-from .termdock_lib import links, styles
+from .termdock_lib import agents, links, styles
 from .termdock_lib.client import Screen, Sidecar
 
 PANEL = "termdock"
@@ -1416,6 +1416,23 @@ def _send_click(view, args):
 def _save_option(key, value):
     settings().set(key, value)
     sublime.save_settings(SETTINGS_FILE)
+
+
+class TermdockSetupAgentsCommand(sublime_plugin.WindowCommand):
+    """Turn on the settings Copilot CLI, Claude Code and Codex need to signal
+    TermDock when a turn ends or they wait for you."""
+
+    def run(self):
+        lines = []
+        for name, path, changed, error in agents.setup_all():
+            if error:
+                lines.append("%s: %s" % (name, error))
+            elif changed:
+                lines.append("%s: updated %s" % (name, path))
+            else:
+                lines.append("%s: already set up" % name)
+        sublime.message_dialog("TermDock\n\n%s\n\nRestart the agents in your terminal tabs to pick it up."
+                               % "\n".join(lines))
 
 
 class TermdockSelectThemeCommand(sublime_plugin.WindowCommand):
