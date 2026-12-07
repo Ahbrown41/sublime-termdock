@@ -1,0 +1,26 @@
+{
+	"schema_version": "3.0.0",
+	"packages": [
+		{
+			"name": "TermDock",
+			"description": "A tabbed terminal dock for Sublime Text 4, with a Go sidecar for PTYs and VT emulation.",
+			"author": "Ahbrown41",
+			"homepage": "https://github.com/Ahbrown41/sublime-termdock",
+			"details": "https://github.com/Ahbrown41/sublime-termdock",
+			"labels": ["terminal", "terminal emulator", "ai"],
+			"releases": [
+				{
+					"sublime_text": ">=4107",
+					"platforms": [
+						"osx-x64", "osx-arm64",
+						"linux-x64", "linux-arm64",
+						"windows-x64", "windows-arm64"
+					],
+					"python_versions": ["3.8"],
+					"asset": "TermDock-${platform}.sublime-package",
+					"tags": true
+				}
+			]
+		}
+	]
+}

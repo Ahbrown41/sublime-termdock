@@ -136,8 +136,10 @@ def sidecar():
     if not path:
         sublime.error_message(
             "TermDock: the termdockd sidecar for %s-%s was not found.\n\n"
-            "Package Control installs include it. From a git checkout, build it with "
-            "`make build` in the TermDock package folder (needs Go), or set "
+            "Package Control installs include it, but only from the release packages: add "
+            "https://raw.githubusercontent.com/Ahbrown41/sublime-termdock/main/repository.json "
+            "as the repository (not the plain GitHub URL) and reinstall. From a git checkout, "
+            "build it with `make build` in the TermDock package folder (needs Go), or set "
             "\"sidecar_path\" in the TermDock settings." % (sublime.platform(), sublime.arch())
         )
         return None

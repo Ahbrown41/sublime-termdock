@@ -21,7 +21,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Tracked paths that users do not need.
 EXCLUDE_PREFIXES = (".github/", ".claude/", "sidecar/", "tests/", "tools/")
-EXCLUDE_FILES = {".gitignore", "Makefile"}  # keep .python-version: picks the 3.8 plugin host
+EXCLUDE_FILES = {".gitignore", "Makefile", "repository.json"}  # keep .python-version: picks the 3.8 plugin host
 
 # Go os/arch -> Package Control platform.
 PLATFORMS = {

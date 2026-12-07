@@ -54,6 +54,14 @@ directory and runs it from there.
 `.python-version` must stay in the package: it selects the Python 3.8 plugin
 host.
 
+## Installing before it is in the channel
+
+`repository.json` in the repo root is a Package Control repository file with
+the same release entry as below. Users add
+`https://raw.githubusercontent.com/Ahbrown41/sublime-termdock/main/repository.json`
+(**Package Control: Add Repository**). Adding the plain GitHub URL instead
+installs the source archive of the tag, which has no sidecar.
+
 ## Registering with Package Control (once)
 
 Open a pull request against

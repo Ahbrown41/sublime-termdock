@@ -21,6 +21,14 @@ A tabbed terminal dock for Sublime Text 4.
 
 Command palette → **Package Control: Install Package** → **TermDock**. The package for your OS and CPU (macOS, Linux and Windows, Intel/AMD and ARM) already includes the sidecar, so there is nothing to build.
 
+Until TermDock is in the default channel, add this repository first (**Package Control: Add Repository**), then install as above:
+
+```
+https://raw.githubusercontent.com/Ahbrown41/sublime-termdock/main/repository.json
+```
+
+Don't add the plain `https://github.com/Ahbrown41/sublime-termdock` URL: Package Control then installs the source tree without the sidecar, and TermDock reports that `termdockd` was not found.
+
 ### From source
 
 Needs Sublime Text 4 and Go 1.25+ to build the sidecar.
