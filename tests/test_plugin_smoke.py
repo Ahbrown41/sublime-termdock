@@ -285,6 +285,7 @@ def _install_fake_sublime():
     sublime = types.ModuleType("sublime")
     sublime.Region = Region
     sublime.LAYOUT_INLINE = 0
+    sublime.LAYOUT_BELOW = 1
     sublime.ENCODED_POSITION = 1
     sublime.DRAW_NO_OUTLINE, sublime.DRAW_NO_FILL, sublime.DRAW_SOLID_UNDERLINE = 256, 32, 512
     sublime.platform = lambda: "linux"
@@ -734,13 +735,12 @@ class PluginSmokeTest(unittest.TestCase):
         self.pump(lambda: dock.active.screen.mouse and dock.active.screen.alt, "mouse mode")
         listener.on_deactivated(view)
         window.focused = None
-        self.assertEqual(click(2, 1), ("termdock_noop", {}))
+        self.assertIsNone(click(2, 1))      # reported, and still selectable
         self.assertIs(window.focused, view)
         self.assertTrue(dock.focused and dock.active.focused)
         self.assertTrue(td._panel_focus[window.id()])
         self.pump(lambda: "^[[<0;3;2M^[[<0;3;2m" in view.text, "click reported")
-        self.assertEqual(click(4, 0, event={"button": 2, "modifier_keys": {"alt": True, "shift": True}}),
-                         ("termdock_noop", {}))
+        self.assertIsNone(click(4, 0, event={"button": 2, "modifier_keys": {"alt": True, "shift": True}}))
         self.pump(lambda: "^[[<10;5;1M" in view.text, "right alt click reported")
         # shift+click still selects; clicks on the tab strip are not the program's
         self.assertIsNone(click(2, 1, extend=True))
@@ -809,7 +809,7 @@ class PluginSmokeTest(unittest.TestCase):
         window = self.window = Window()
         window.commands = td
         dock = td.dock_for(window)
-        self.assertEqual(dock.view.erased_phantoms, ["termdock_tabs"])
+        self.assertEqual(dock.view.erased_phantoms, ["termdock_tabs", "termdock_images"])
 
     def test_caret_returns_to_terminal_cursor_after_click(self):
         td = self.td
@@ -828,11 +828,47 @@ class PluginSmokeTest(unittest.TestCase):
         sel.clear()
         sel.add(td.sublime.Region(1, 1))      # a click elsewhere
         td.TermdockListener().on_selection_modified(dock.view)
+        self.assertEqual([(r.a, r.b) for r in sel], [(1, 1)])   # waits out a drag
+        dock._restore_later(dock.restore_token)
         self.assertEqual([(r.a, r.b) for r in sel], [(want, want)])
         sel.clear()
         sel.add(td.sublime.Region(1, 3))      # a selection to copy stays
         td.TermdockListener().on_selection_modified(dock.view)
         self.assertEqual([(r.a, r.b) for r in sel], [(1, 3)])
+        dock._restore_later(dock.restore_token)
+        self.assertEqual([(r.a, r.b) for r in sel], [(1, 3)])
+        # output that rewrites the selected row must not drop the selection
+        row = dock.view.text_point(dock.strip_line + 1, 0)
+        sel.clear()
+        sel.add(td.sublime.Region(row, row + 3))
+        delta = session.screen.apply({"n": 3, "rows": [{"y": 0, "t": "ONE"}]})
+        dock.paint(delta)
+        self.assertEqual(dock.view.substr(dock.view.line(row)), "ONE")
+        self.assertEqual([(r.a, r.b) for r in sel], [(row, row + 3)])
+
+    def test_inline_image_shows_in_a_phantom_below_its_line(self):
+        td = self.td
+        window = self.window = Window()
+        window.commands = td
+        dock = td.dock_for(window)
+        session = td.Session(dock, {"name": "test", "cmd": ["sh"]})
+        dock.sessions.append(session)
+        dock.activate(session)
+        td._sessions[session.id] = session
+        self.addCleanup(td._sessions.pop, session.id, None)
+        td._dispatch({"ev": "image", "id": session.id, "iid": 1, "data": "iVBORw0KGgo=",
+                      "w": 2000, "h": 1000, "args": {}})
+        td._dispatch({"ev": "frame", "id": session.id, "n": 3, "img": [{"i": 1, "line": 1}],
+                      "rows": [{"y": 0, "t": "a"}, {"y": 1, "t": "b"}, {"y": 2, "t": "c"}]})
+        shown = dock.image_phantoms.phantoms
+        self.assertEqual(len(shown), 1)
+        self.assertEqual(shown[0].region.begin(), dock.view.text_point(dock.strip_line + 2, 0))
+        # too big for the panel (90% of its height is the limit): scaled down, same shape
+        self.assertIn('width="324" height="162"', shown[0].content)
+        self.assertIn("data:image/png;base64,iVBORw0KGgo=", shown[0].content)
+        # a clear drops it
+        td._dispatch({"ev": "frame", "id": session.id, "n": 3, "reset": True, "rows": []})
+        self.assertEqual(dock.image_phantoms.phantoms, [])
 
     def test_background_fills_only_gaps_between_coloured_runs(self):
         td = self.td

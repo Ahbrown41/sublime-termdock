@@ -33,6 +33,8 @@ FIRST_HISTORY_LINE = 0
 HISTORY_BLOCK = 256
 # While a full-screen program runs, the wheel is polled this often.
 WHEEL_POLL_MS = 30
+CARET_RESTORE_DELAY_MS = 350
+
 # Extra lines of headroom so the tab strip phantom never forces a scroll.
 SLACK_LINES = 1
 POLL_MS = 150
@@ -179,6 +181,8 @@ def _dispatch(event):
         elif (event.get("rows") or event.get("hist")) and not session.unseen:
             session.unseen = True
             dock.draw_tabs()
+    elif kind == "image":
+        session.screen.add_picture(event)
     elif kind == "title":
         session.title = event.get("title") or ""
         dock.draw_tabs()
@@ -470,11 +474,16 @@ class Dock(object):
         self.live_hint = None      # (line, content) of the "back to live" annotation
         self.focused = False       # the dock view has keyboard focus
         self.restoring = False
+        self.restore_token = 0
         self.view = self._make_view()
         # The panel outlives a plugin reload and a new PhantomSet does not know
         # the old one's phantoms, so drop them or the strip would be drawn twice.
         self.view.erase_phantoms("termdock_tabs")
         self.phantoms = sublime.PhantomSet(self.view, "termdock_tabs")
+        self.view.erase_phantoms("termdock_images")
+        self.image_phantoms = sublime.PhantomSet(self.view, "termdock_images")
+        self.image_key = ()      # what the image phantoms were last built from
+        self.image_html = {}     # (picture id, width, height) -> phantom body
         self.polling = False
 
     # -- view ---------------------------------------------------------------
@@ -932,6 +941,7 @@ class Dock(object):
         if trimmed:
             self._forget_history_before(screen.history_base)
         self._paint_styles(screen)
+        self._paint_images(screen)
         self.place_cursor()
 
         if full or self.following:
@@ -1006,6 +1016,35 @@ class Dock(object):
             key = "tdh%dl" % block
             view.add_regions(key, view.get_regions(key) + regions, LINK_SCOPE, "", LINK_FLAGS)
             self.history_keys.setdefault(block, set()).add(key)
+
+    def _paint_images(self, screen):
+        """Show inline images (OSC 1337, e.g. imgcat) in phantoms below the
+        line they were drawn on."""
+        if not screen.placements and not self.image_key:
+            return
+        view, items, key = self.view, [], []
+        base, kept = screen.history_base, len(screen.history)
+        for iid, absolute in screen.placements:
+            picture = screen.pictures.get(iid)
+            rel = absolute - base
+            if picture is None or rel < 0 or rel >= kept + len(screen.rows):
+                continue
+            line = FIRST_HISTORY_LINE + rel + (1 if rel >= kept else 0)
+            point = view.text_point(line, 0)
+            width, height = _picture_size(picture, view)
+            key.append((point, iid, width, height))
+            html_key = (iid, width, height)
+            if html_key not in self.image_html:
+                self.image_html[html_key] = _picture_html(picture, width, height)
+            items.append(sublime.Phantom(
+                sublime.Region(point, point), self.image_html[html_key], sublime.LAYOUT_BELOW))
+        key = tuple(key)
+        if key != self.image_key:
+            self.image_key = key
+            self.image_phantoms.update(items)
+            live = set((k[1], k[2], k[3]) for k in key)
+            for stale in [k for k in self.image_html if k not in live]:
+                del self.image_html[stale]
 
     def _forget_history_before(self, first_abs):
         """Drop the region keys of blocks whose lines have all been trimmed."""
@@ -1093,6 +1132,16 @@ class Dock(object):
         back, as a terminal never lets the cursor wander. A selection made to
         copy text is left alone."""
         if not self.restoring and self.visible():
+            if all(r.empty() for r in self.view.sel()):
+                # Wait out a mouse press: snapping back at once would move
+                # the anchor of a drag away from where the user clicked.
+                self.restore_token += 1
+                token = self.restore_token
+                sublime.set_timeout(lambda: self._restore_later(token), CARET_RESTORE_DELAY_MS)
+            return
+
+    def _restore_later(self, token):
+        if token == self.restore_token and not self.restoring and self.visible():
             self.restoring = True
             try:
                 self.place_cursor()
@@ -1139,6 +1188,12 @@ def _active_session(view):
 # commands
 # --------------------------------------------------------------------------
 
+def _clamped_point(view, rowcol):
+    row, col = rowcol
+    line = view.line(view.text_point(row, 0))
+    return min(line.begin() + col, line.end())
+
+
 class TermdockApplyCommand(sublime_plugin.TextCommand):
     """Internal: edit the panel buffer for one frame.
 
@@ -1173,10 +1228,18 @@ class TermdockApplyCommand(sublime_plugin.TextCommand):
             elif have > want:
                 end = view.text_point(want - 1, 0)
                 view.erase(edit, sublime.Region(end, view.size()))
+            # Replacing a line collapses a selection that touches it, which
+            # would lose text being selected for copy while output streams in.
+            selection = view.sel()
+            kept = [(view.rowcol(r.a), view.rowcol(r.b)) for r in selection if not r.empty()]
             for y, text in rows:
                 line = view.line(view.text_point(first_row + y, 0))
                 if view.substr(line) != text:
                     view.replace(edit, line, text)
+            if kept:
+                selection.clear()
+                for start, end in kept:
+                    selection.add(sublime.Region(_clamped_point(view, start), _clamped_point(view, end)))
         finally:
             view.set_read_only(True)
 
@@ -1393,13 +1456,57 @@ def _gap_regions(base, length, styled):
     return out
 
 
+def _picture_size(picture, view):
+    """Display size in pixels of an inline image: what the program asked for
+    (cells, Npx or N%), else its own size, never wider than the panel."""
+    natural_w, natural_h = float(picture.get("w") or 1), float(picture.get("h") or 1)
+    args = picture.get("args") or {}
+    extent = view.viewport_extent()
+    room_w = max(50.0, extent[0] - 3 * view.em_width())
+    room_h = max(50.0, extent[1] * 0.9)
+
+    def dimension(value, cell, total):
+        value = (value or "").strip().lower()
+        try:
+            if value.endswith("px"):
+                return float(value[:-2])
+            if value.endswith("%"):
+                return float(value[:-1]) * total / 100.0
+            return float(value) * cell if value and value != "auto" else None
+        except ValueError:
+            return None
+
+    want_w = dimension(args.get("width"), view.em_width(), room_w)
+    want_h = dimension(args.get("height"), view.line_height(), room_h)
+    if want_w and want_h and args.get("preserveaspectratio", "1") != "0":
+        scale = min(want_w / natural_w, want_h / natural_h)
+        want_w, want_h = natural_w * scale, natural_h * scale
+    elif want_w:
+        want_h = want_h or natural_h * want_w / natural_w
+    elif want_h:
+        want_w = natural_w * want_h / natural_h
+    else:
+        want_w, want_h = natural_w, natural_h
+    shrink = min(1.0, room_w / want_w, room_h / want_h)
+    return max(1, int(want_w * shrink)), max(1, int(want_h * shrink))
+
+
+def _picture_html(picture, width, height):
+    data = picture.get("data", "")
+    kind = "jpeg" if data.startswith("/9j/") else "gif" if data.startswith("R0lGOD") else "png"
+    return (
+        '<body id="termdock-image" style="margin: 0; padding: 4px 0">'
+        '<img src="data:image/%s;base64,%s" width="%d" height="%d"></body>'
+    ) % (kind, data, width, height)
+
+
 def _link_regions(base, spans):
     return [sublime.Region(base + start, base + start + length) for start, length, _ in spans]
 
 
 def _send_click(view, args):
-    """Hand a click to a program that asked for mouse events. Returns True
-    if the click was sent (and must not move Sublime's caret)."""
+    """Report a click to a program that asked for mouse events. Returns True
+    if it was sent."""
     session = _active_session(view)
     event = args.get("event")
     if (session is None or not session.screen.mouse or not event
@@ -1518,10 +1625,10 @@ class TermdockListener(sublime_plugin.EventListener):
         dock = dock_for(view.window(), create=False)
         if dock is not None:
             dock.focus()
-        # A plain click goes to a program that asked for the mouse (vim,
-        # htop, tmux). Shift+click still selects text, as in other terminals.
-        if not args.get("extend") and _send_click(view, args):
-            return ("termdock_noop", {})
+        # A plain click is reported to a program that asked for the mouse (vim,
+        # htop, tmux) but still reaches Sublime, so dragging selects text to copy.
+        if not args.get("extend"):
+            _send_click(view, args)
         return None
 
     def on_selection_modified(self, view):

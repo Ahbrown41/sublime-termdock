@@ -116,6 +116,9 @@ class Screen(object):
         self.history = collections.deque()   # (text, runs), oldest first
         self.history_base = 0   # absolute index of history[0]; only ever grows
         self.history_links = {}  # absolute history index -> link spans (lines that have any)
+        self.pictures = {}      # id -> inline image event (data, w, h, args)
+        self.placements = []    # (picture id, absolute line) of images in the output
+        self._placed_up_to = 0  # highest picture id a frame has placed
         self.max_history = max_history
 
     def row_link(self, y, col):
@@ -128,6 +131,16 @@ class Screen(object):
         """URL of the hyperlink at code point col of history[index], or None."""
         return _link_at(self.history_links.get(self.history_base + index), col)
 
+    def add_picture(self, event):
+        self.pictures[event.get("iid")] = event
+
+    def _forget_pictures(self):
+        """Drop placements that left the history, and pictures nothing shows."""
+        self.placements = [p for p in self.placements if p[1] >= self.history_base]
+        shown = set(p[0] for p in self.placements)
+        for iid in [i for i in self.pictures if i not in shown and i <= self._placed_up_to]:
+            del self.pictures[iid]
+
     def apply(self, frame):
         """Fold a frame event in and report what changed as a Delta."""
         delta = Delta()
@@ -135,7 +148,9 @@ class Screen(object):
             self.history_base += len(self.history)
             self.history.clear()
             self.history_links.clear()
+            self.placements = []
             delta.reset = True
+        start = self.history_base + len(self.history)
         for line in frame.get("hist") or []:
             item = (line.get("t", ""), line.get("r") or [])
             if line.get("l"):
@@ -157,6 +172,12 @@ class Screen(object):
                 # more was dropped than existed before this frame: simpler to
                 # redraw than to patch
                 delta.reset = True
+
+        for img in frame.get("img") or []:
+            self.placements.append((img["i"], start + img["line"]))
+            self._placed_up_to = max(self._placed_up_to, img["i"])
+        if self.pictures:
+            self._forget_pictures()
 
         n = frame.get("n", len(self.rows))
         resized = n != len(self.rows)

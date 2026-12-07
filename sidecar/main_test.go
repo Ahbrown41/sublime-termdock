@@ -431,6 +431,39 @@ func TestParseNotify(t *testing.T) {
 	}
 }
 
+const tinyPNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+
+func TestParseImage(t *testing.T) {
+	img, ok := parseImage([]byte("1337;File=name=eA==;inline=1;width=10:" + tinyPNG))
+	if !ok || img.width != 1 || img.height != 1 || img.args["width"] != "10" {
+		t.Fatalf("parseImage = %+v, %v", img, ok)
+	}
+	for _, bad := range []string{
+		"1337;File=inline=0:" + tinyPNG, // a download, not a picture
+		"1337;File=inline=1:!!!",        // not base64
+		"1337;File=inline=1:aGVsbG8=",   // not an image
+		"1337;SetUserVar=a=b",           // another 1337 command
+	} {
+		if _, ok := parseImage([]byte(bad)); ok {
+			t.Errorf("parseImage(%q) accepted", bad)
+		}
+	}
+}
+
+func TestInlineImageEvent(t *testing.T) {
+	h := newHarness(t)
+	spawnSh(t, h)
+	h.send(map[string]any{"op": "text", "id": "1", "text": "printf '\\033]1337;File=inline=1:" + tinyPNG + "\\007\\n'\r"})
+	ev := h.until("image", func(ev map[string]any) bool { return ev["ev"] == "image" })
+	if ev["w"] != float64(1) || ev["h"] != float64(1) || ev["iid"] != float64(1) {
+		t.Fatalf("image event = %v", ev)
+	}
+	frame := h.until("placement", func(ev map[string]any) bool { return ev["ev"] == "frame" && ev["img"] != nil })
+	if placed, _ := frame["img"].([]any); len(placed) != 1 {
+		t.Fatalf("frame img = %v", frame["img"])
+	}
+}
+
 func TestNotifyAndFocus(t *testing.T) {
 	h := newHarness(t)
 	spawnSh(t, h)

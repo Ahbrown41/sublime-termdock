@@ -51,6 +51,10 @@ type session struct {
 	// Where the last mouse click landed, so wheel events (which the plugin
 	// sends without a position) go to the same place. -1 = never clicked.
 	mouseX, mouseY int
+	// Inline images (OSC 1337) seen since the last frame, and a counter for
+	// their ids.
+	images    []pendingImage
+	nextImage int
 
 	dirty    chan struct{}
 	closed   chan struct{}
@@ -133,6 +137,20 @@ func newSession(req request, out *emitter, done func()) (*session, error) {
 			return true
 		})
 	}
+
+	s.em.RegisterOscHandler(1337, func(data []byte) bool {
+		if img, ok := parseImage(data); ok {
+			s.nextImage++
+			sb := s.em.Scrollback()
+			line := int(sb.Total()-s.histTotal) + s.em.CursorPosition().Y
+			s.images = append(s.images, pendingImage{id: s.nextImage, line: line})
+			out.emit(map[string]any{
+				"ev": "image", "id": s.id, "iid": s.nextImage,
+				"data": img.data, "w": img.width, "h": img.height, "args": img.args,
+			})
+		}
+		return true
+	})
 
 	go s.readLoop()
 	go s.replyLoop()
@@ -329,6 +347,18 @@ func (s *session) emitFrame() int {
 	}
 	if lost > 0 {
 		frame["lost"] = lost
+	}
+	if len(s.images) > 0 {
+		placed := []map[string]int{}
+		for _, img := range s.images {
+			if line := img.line - lost; line >= 0 && !reset {
+				placed = append(placed, map[string]int{"i": img.id, "line": line})
+			}
+		}
+		s.images = s.images[:0]
+		if len(placed) > 0 {
+			frame["img"] = placed
+		}
 	}
 	s.mu.Unlock()
 	s.out.emit(frame)
