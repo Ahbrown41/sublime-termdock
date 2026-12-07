@@ -28,7 +28,7 @@ package: dist
 release:
 	@case "$(VERSION)" in *-dev|"") echo "usage: make release VERSION=x.y.z"; exit 1;; esac
 	@command -v gh >/dev/null || { echo "release: the GitHub CLI (gh) is not installed"; exit 1; }
-	@gh auth status >/dev/null 2>&1 || { echo "release: run 'gh auth login' first"; exit 1; }
+	@gh api user --silent >/dev/null 2>&1 || { echo "release: run 'gh auth login' first"; exit 1; }
 	@test -z "$$(git status --porcelain)" || { echo "release: commit or stash your changes first"; exit 1; }
 	@git fetch --quiet origin
 	@test "$$(git rev-parse HEAD)" = "$$(git rev-parse @{u} 2>/dev/null)" || { echo "release: push this branch first (HEAD must match its upstream)"; exit 1; }
