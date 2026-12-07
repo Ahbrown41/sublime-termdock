@@ -120,7 +120,7 @@ The panel buffer is the history, then the tab strip line, then the live screen r
 
 ## Known gaps
 
-- **Tested mostly against a fake.** `tests/test_plugin_smoke.py` drives the plugin against a fake of the Sublime API plus the real sidecar, which checks the plumbing but not how Sublime actually draws, so colours, backgrounds and the caret have only been checked by eye on macOS. On Windows, CI runs the sidecar against a real ConPTY, but the plugin has not been used in Sublime there.
+- **Windows is untested in Sublime.** CI runs the sidecar against a real ConPTY there, but the plugin has only been used in Sublime on macOS.
 - **The tab strip sits at the top of the live screen**, so it scrolls out of view when you scroll back through history. An annotation on the top line stands in for it (tab name, ‹ › to switch, ↓ live), and typing or `shift+end` also brings you back.
 - **Tinted panels are matched by calculation.** Sublime gives plugins no way to read the colour a UI theme tints the panel with, so TermDock reads `color_scheme_tint` from the active `.sublime-theme` file and mixes it into the background. If the text background still differs from the panel (a theme that tints conditionally, or "auto" themes), set `theme_overrides.background` to the panel's colour. The blank line below the live screen is not filled.
 - **No caret while a program hides the cursor.** Full-screen programs that draw their own cursor (Copilot CLI) hide the terminal's, so no caret is shown rather than a misplaced one.
