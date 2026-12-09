@@ -22,7 +22,7 @@ import (
 // the way the plugin does.
 type harness struct {
 	t      *testing.T
-	in     *io.PipeWriter
+	in     io.WriteCloser
 	events chan map[string]any
 	rows   map[int]map[string]any
 	last   map[string]any
@@ -37,9 +37,15 @@ func newHarness(t *testing.T) *harness {
 		serve(inR, outW)
 		outW.Close()
 	}()
-	h := &harness{t: t, in: inW, events: make(chan map[string]any, 1024), rows: map[int]map[string]any{}}
+	return harnessOn(t, inW, outR)
+}
+
+// harnessOn drives whatever server reads requests from in and writes events to out.
+func harnessOn(t *testing.T, in io.WriteCloser, out io.Reader) *harness {
+	t.Helper()
+	h := &harness{t: t, in: in, events: make(chan map[string]any, 1024), rows: map[int]map[string]any{}}
 	go func() {
-		sc := bufio.NewScanner(outR)
+		sc := bufio.NewScanner(out)
 		sc.Buffer(make([]byte, 1<<20), 1<<24)
 		for sc.Scan() {
 			var ev map[string]any
@@ -49,7 +55,7 @@ func newHarness(t *testing.T) *harness {
 		}
 		close(h.events)
 	}()
-	t.Cleanup(func() { inW.Close() })
+	t.Cleanup(func() { in.Close() })
 	return h
 }
 

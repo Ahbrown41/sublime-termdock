@@ -158,6 +158,13 @@
 
 	// ---- Advanced ---------------------------------------------------------
 
+	// Terminals survive a plugin reload (saving a plugin file, a package
+	// upgrade): the sidecar keeps the programs running for this many seconds
+	// while the plugin is away, and the tabs come back with their output.
+	// Closing Sublime ends them after the same delay. 0 turns this off, so
+	// programs end with the plugin. Not available on Windows yet.
+	"reattach_seconds": 60,
+
 	// Path to the termdockd binary. Empty looks in the package's bin/ folder,
 	// then on PATH.
 	"sidecar_path": ""

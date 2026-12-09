@@ -1,6 +1,11 @@
 # Sidecar protocol
 
-`termdockd` reads requests on stdin and writes events on stdout, one JSON object per line (UTF-8). It exits, killing all sessions, when stdin closes.
+`termdockd` exchanges one JSON object per line (UTF-8) with the plugin, in one of two modes:
+
+- **stdio** (no arguments): requests on stdin, events on stdout. It exits, killing all sessions, when stdin closes. Used on Windows and when `reattach_seconds` is 0.
+- **socket** (`termdockd --listen PATH --grace 60s`): serves a Unix socket (mode 0600). One plugin is connected at a time; a new connection replaces the old one. Sessions keep running while no plugin is connected; after `--grace` without one, or on a `shutdown` request, every program is killed and the sidecar exits (removing the socket). This is what lets terminals survive a plugin reload.
+
+Each connection starts with a `hello` event. The plugin checks its `protocol` and refuses a sidecar that speaks another version.
 
 ## Requests
 
@@ -19,13 +24,17 @@ Every request has `op` and a session `id` chosen by the plugin.
 | `cwd` | | reply with a `cwd` event (`asked: true`) giving the program's working directory (Linux, macOS; empty elsewhere) |
 | `refresh` | | make the next frame carry every row and the whole history (as a `reset`) |
 | `dump` | | reply with a `dump` event holding scrollback + screen as plain text |
-| `kill` | | kill the program |
+| `kill` | | kill the program; for a session that already ended (see `sessions`), forget it |
+| `list` | (no `id`) | reply with a `sessions` event |
+| `shutdown` | (no `id`) | socket mode: kill every program and exit |
 
 ## Events
 
 | ev | fields | meaning |
 |---|---|---|
-| `hello` | `version` | sent once at start |
+| `hello` | `version`, `protocol`, `pid` | first event on every connection. `protocol` is 2 (a sidecar without it is protocol 1) |
+| `sessions` | `sessions`: `[{"id", "exited", "code"}]` | reply to `list`. A session whose program ended while no plugin was connected is kept, with `exited: true` and its exit `code`, so a reconnecting plugin can `refresh` its final screen; `kill` then forgets it |
+| `image` | `iid`, `data` (base64), `w`, `h` (pixels), `args` | an inline image (OSC 1337 `File=`, or `MultipartFile`/`FilePart`/`FileEnd`); the next frame's `img` places it |
 | `frame` | see below | history lines and screen rows that changed since the last frame |
 | `title` | `title` | the program set the window title |
 | `cwd` | `cwd`, `asked` | the shell reported its directory (OSC 7, a `file://` URL), or the reply to a `cwd` request (a path, `asked: true`) |
@@ -55,5 +64,6 @@ Every request has `op` and a session `id` chosen by the plugin.
 - `cur` – cursor position on the screen, `x` in code points of its row. `vis` is false when hidden.
 - `alt` – alternate screen active.
 - `mouse` – true while the program has asked for mouse events (omitted otherwise).
+- `img` – images from `image` events placed since the last frame: `[{"i": iid, "line": n}]`, where `line` counts from the first line of this frame's `hist` through to the screen rows.
 
 Frames are coalesced: at most one every ~16 ms, spaced ~80 ms apart while a program floods output.

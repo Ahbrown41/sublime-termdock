@@ -5,9 +5,15 @@ No Sublime imports here so this module can be unit tested on its own.
 
 import collections
 import json
+import os
+import socket
 import subprocess
 import sys
 import threading
+import time
+
+# Must match the sidecar's protocol constant (sidecar/main.go).
+PROTOCOL = 2
 
 
 class Sidecar(object):
@@ -71,6 +77,10 @@ class Sidecar(object):
         except Exception:
             proc.kill()
 
+    def detach(self):
+        """A stdio sidecar cannot outlive its pipes: same as stop()."""
+        self.stop()
+
     def _read(self):
         proc = self.proc
         try:
@@ -88,6 +98,116 @@ class Sidecar(object):
                 except (OSError, ValueError):
                     pass
             if self.on_exit:
+                self.on_exit()
+
+
+class SocketSidecar(object):
+    """Talks to a termdockd that serves a Unix socket (termdockd --listen).
+
+    Unlike the stdio Sidecar, the process is not tied to this object: it keeps
+    its programs running for a grace period after detach(), so the plugin can
+    reconnect after a reload and find its terminals still there.
+    """
+
+    def __init__(self, path, socket_path, on_event, on_exit=None, grace=60):
+        self.path = path
+        self.socket_path = socket_path
+        self.on_event = on_event
+        self.on_exit = on_exit
+        self.grace = grace
+        self.sock = None
+        self.pid = None        # the sidecar's, from its hello
+        self.spawned = False   # this object started the process
+        self._lock = threading.Lock()
+
+    def connect(self):
+        """Connect to a sidecar already listening. Returns False if none is."""
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.connect(self.socket_path)
+        except OSError:
+            sock.close()
+            return False
+        self.sock = sock
+        thread = threading.Thread(target=self._read, args=(sock,), name="termdock-reader")
+        thread.daemon = True
+        thread.start()
+        return True
+
+    def start(self, timeout=3.0):
+        """Connect, starting the sidecar first if none is listening."""
+        if self.connect():
+            return
+        directory = os.path.dirname(self.socket_path)
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        proc = subprocess.Popen(
+            [self.path, "--listen", self.socket_path, "--grace", "%ds" % max(1, int(self.grace))],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            # its own session: it must outlive this plugin host's children
+            start_new_session=True, close_fds=True,
+        )
+        # Reap it whenever it exits, even long after this object is gone (the
+        # thread outlives a plugin reload), so no zombie is left behind.
+        reaper = threading.Thread(target=proc.wait, name="termdock-reaper")
+        reaper.daemon = True
+        reaper.start()
+        self.spawned = True
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.connect():
+                return
+            time.sleep(0.01)
+        raise OSError("termdockd did not start listening on %s" % self.socket_path)
+
+    def alive(self):
+        return self.sock is not None
+
+    def send(self, **msg):
+        """Send one request. Returns False if the connection is gone."""
+        sock = self.sock
+        if sock is None:
+            return False
+        data = (json.dumps(msg, separators=(",", ":")) + "\n").encode("utf-8")
+        with self._lock:
+            try:
+                sock.sendall(data)
+            except OSError:
+                return False
+        return True
+
+    def detach(self):
+        """Disconnect, leaving the programs running for the grace period."""
+        sock, self.sock = self.sock, None
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            sock.close()
+
+    def stop(self):
+        """Kill every program and stop the sidecar."""
+        self.send(op="shutdown")
+        self.detach()
+
+    def _read(self, sock):
+        try:
+            with sock.makefile("rb") as stream:
+                for line in stream:
+                    try:
+                        event = json.loads(line.decode("utf-8"))
+                    except ValueError:
+                        continue
+                    if event.get("ev") == "hello":
+                        self.pid = event.get("pid")
+                    self.on_event(event)
+        except (OSError, ValueError):
+            pass
+        finally:
+            ours = self.sock is sock
+            if ours:
+                self.sock = None
+            if ours and self.on_exit:
                 self.on_exit()
 
 

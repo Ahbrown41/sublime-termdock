@@ -12,6 +12,8 @@ A tabbed terminal dock for Sublime Text 4.
 - **Clickable output** – cmd+click (ctrl+click on Windows / Linux) opens URLs, OSC 8 hyperlinks (`ls --hyperlink`, gcc, ripgrep; underlined with dots), and paths like `src/main.go:42:7` at that line, resolved against the shell's current directory. Quote paths that contain spaces.
 - **Inline images** – programs that use iTerm2's image protocol (`OSC 1337`) show real, full-resolution images below their line, scaled to the panel. Use `scripts/imgcat.sh photo.png` (works over ssh too) or iTerm2's own `imgcat`. Tools that draw with half-block characters instead (such as the Go `imgcat`) are limited to that coarse resolution by design.
 - **Knows when a program needs you** – when an agent CLI (Copilot CLI, Claude Code, Codex, …) finishes its turn or waits for approval, its tab gets an orange dot, the status bar says so, and a desktop notification appears if you are not looking at that terminal. Programs that ask are told when the terminal gains or loses focus. See [Agent CLIs](#agent-clis), which also has a one-step setup.
+- **Builds in a terminal** – use `"target": "termdock_exec"` in a build system to run builds in a terminal tab: real colours and prompts, `✓` / `✗ code` on the tab, F4 to jump to errors, **Build: Cancel** to stop. Other plugins can open, drive and close terminals with `termdock_open`, `termdock_send` and `termdock_close`. See [Builds and the plugin API](docs/api.md).
+- **Survives a plugin reload** – saving a plugin file or upgrading the package no longer kills your terminals: running programs carry on and the tabs come back with their output (macOS and Linux).
 - **Out-of-process** – a small Go sidecar (`termdockd`) owns the PTYs, the VT emulation and the scrollback, and sends only changed rows. Sublime's plugin host just paints.
 
 > Status: early. The sidecar and the plugin plumbing are covered by automated tests, and the plugin has been used in Sublime Text on macOS (see [Known gaps](#known-gaps)).
@@ -95,6 +97,7 @@ Desktop notifications use `osascript` on macOS, `notify-send` on Linux (if insta
 | Tabs and lifecycle | `close_on_exit`, `confirm_close`, `hide_on_last_close`, `tab_title`, `tab_max_length`, `tab_close_button` |
 | Look | `theme`, `themes`, `theme_overrides`, `font_face`, `font_size`, `line_padding_top` / `_bottom`, `padding`, `block_caret`, `caret_style`, `bold_as_bright` |
 | Behaviour | `wheel_speed`, `mouse_reporting`, `open_links`, `copy_on_select`, `notifications`, `bell`, `passthrough_keys`, `scrollback_lines` |
+| Advanced | `reattach_seconds`, `sidecar_path` |
 
 [`TermDock.sublime-settings`](TermDock.sublime-settings) documents each one. Changes apply as soon as you save. `passthrough_keys` hands keys back to Sublime (for example `["ctrl+p", "ctrl+b"]`) instead of sending them to the shell.
 
@@ -119,17 +122,19 @@ A project can override any option in its `.sublime-project`:
 ## How it works
 
 ```
-Sublime plugin (Python)  <-- JSON lines over stdio -->  termdockd (Go)
+Sublime plugin (Python)  <-- JSON lines, Unix socket -->  termdockd (Go)
  paints rows + regions                                   PTY / ConPTY per tab
  tab strip, keys, themes                                 VT emulator + scrollback
                                                          row diffing, ~60 fps cap
 ```
 
+On macOS and Linux the sidecar runs on its own and serves a Unix socket. When the plugin reloads, it disconnects, the sidecar keeps the programs running for `reattach_seconds`, and the reloaded plugin reconnects, rebuilds the tabs from what it saved in the window's settings, and asks for each screen again. A Sublime restart starts a new plugin host, which shuts the old sidecar down instead. On Windows (Sublime's Python has no Unix sockets) the sidecar talks over stdin/stdout and ends with the plugin.
+
 The panel buffer is the history, then the tab strip line, then the live screen rows. The sidecar streams lines to the plugin as they scroll off the screen, so scrolling back is ordinary Sublime scrolling over real text (selectable and searchable). The view follows the live screen until you scroll up, and re-attaches when you scroll back to the bottom or type. Protocol: [`docs/protocol.md`](docs/protocol.md).
 
 ## Known gaps
 
-- **Windows is untested in Sublime.** CI runs the sidecar against a real ConPTY there, but the plugin has only been used in Sublime on macOS.
+- **Windows and Linux are untested in Sublime.** CI runs the sidecar against a real ConPTY on Windows and real PTYs on Linux, but the plugin has only been used in Sublime on macOS. Reports from the [testing checklist](docs/testing.md) on other platforms are welcome.
 - **The tab strip sits at the top of the live screen**, so it scrolls out of view when you scroll back through history. An annotation on the top line stands in for it (tab name, ‹ › to switch, ↓ live), and typing or `shift+end` also brings you back.
 - **Tinted panels are matched by calculation.** Sublime gives plugins no way to read the colour a UI theme tints the panel with, so TermDock reads `color_scheme_tint` from the active `.sublime-theme` file and mixes it into the background. If the text background still differs from the panel (a theme that tints conditionally, or "auto" themes), set `theme_overrides.background` to the panel's colour. The blank line below the live screen is not filled.
 - **No caret while a program hides the cursor.** Full-screen programs that draw their own cursor (Copilot CLI) hide the terminal's, so no caret is shown rather than a misplaced one.
@@ -138,7 +143,8 @@ The panel buffer is the history, then the tab strip line, then the live screen r
 - **Bold / italic** depend on Sublime honouring `font_style` for region scopes; bold falls back to the bright colour (`bold_as_bright`). Strikethrough and blink are not drawn.
 - **Mouse reporting is clicks and wheel only.** Sublime tells plugins about the press of a click but not the release or drags, so a click is sent as press + release and dragging (selecting in vim, resizing tmux panes) does not reach the program.
 - **Unquoted paths with spaces** are not recognised; quote them, or use a program that prints OSC 8 links.
-- Terminals do not survive a Sublime restart or plugin reload.
+- **Terminals survive a plugin reload, not a Sublime restart**, and only on macOS and Linux. Inline images are not restored after a reload.
+- **Builds run in a terminal**, so a build that waits for input waits for you; Sublime's inline error phantoms (`show_errors_inline`) are not shown for TermDock builds.
 
 ## Development
 
@@ -146,6 +152,6 @@ The panel buffer is the history, then the tab strip line, then the live screen r
 make test
 ```
 
-runs `go vet`, the sidecar tests under the race detector, and the Python tests: unit tests for the screen model, links and styles, and a smoke test that drives the plugin against a fake Sublime API and the real sidecar. CI runs them on Linux and macOS, and runs the sidecar against a real ConPTY on Windows. `make keymaps` regenerates the keymap files from `tools/gen_keymaps.py`, and `make agents` sets up agent CLI notifications (see [Agent CLIs](#agent-clis)). `make release VERSION=x.y.z` publishes a release from this machine (needs `gh` logged in or `GITHUB_TOKEN`).
+runs `go vet`, the sidecar tests under the race detector (including socket mode and reconnecting), and the Python tests: unit tests for the screen model, links and styles, and a smoke test that drives the plugin against a fake Sublime API and the real sidecar. CI runs them on Linux and macOS, and runs the sidecar against a real ConPTY on Windows. Before a release, run the manual checklist in [`docs/testing.md`](docs/testing.md) on each platform; it covers what the fake cannot (drawing, focus, the mouse, builds, reloads). `make keymaps` regenerates the keymap files from `tools/gen_keymaps.py`, and `make agents` sets up agent CLI notifications (see [Agent CLIs](#agent-clis)). `make release VERSION=x.y.z` publishes a release from this machine (needs `gh` logged in or `GITHUB_TOKEN`).
 
 Bulk output throughput is tracked by `BenchmarkEmulatorLines` in `sidecar/`. Two upstream modules are carried with small performance patches under [`sidecar/third_party`](sidecar/third_party/README.md).

@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 
 import sublime
@@ -20,7 +21,7 @@ import sublime_plugin
 import webbrowser
 
 from .termdock_lib import agents, links, styles
-from .termdock_lib.client import Screen, Sidecar
+from .termdock_lib.client import PROTOCOL, Screen, Sidecar, SocketSidecar
 
 PANEL = "termdock"
 PANEL_ID = "output." + PANEL
@@ -50,6 +51,9 @@ _docks = {}         # window id -> Dock
 _sessions = {}      # session id -> Session
 _themes = {}        # theme name -> Theme
 _ids = itertools.count(1)
+# Window setting that remembers a window's tabs, so they can be picked up
+# again after a plugin reload (window settings outlive the plugin module).
+STATE_KEY = "termdock_state"
 
 NO_UNDO = getattr(sublime, "NO_UNDO", 0)
 # Hyperlinks (OSC 8) are marked with a dotted underline in the text colour.
@@ -154,11 +158,10 @@ def sidecar():
             "\"sidecar_path\" in the TermDock settings." % (sublime.platform(), sublime.arch())
         )
         return None
-    proc = Sidecar(
-        path,
-        lambda event: sublime.set_timeout(lambda: _dispatch(event), 0),
-        lambda: sublime.set_timeout(_sidecar_gone, 0),
-    )
+    if _survives_reload():
+        proc = _socket_sidecar(path, _new_socket_path())
+    else:
+        proc = Sidecar(path, *_sidecar_callbacks())
     try:
         proc.start()
     except OSError as exc:
@@ -168,14 +171,75 @@ def sidecar():
     return proc
 
 
+def _sidecar_callbacks():
+    def on_event(event):
+        sublime.set_timeout(lambda: _dispatch(event), 0)
+
+    def on_exit():
+        sublime.set_timeout(_sidecar_gone, 0)
+    return on_event, on_exit
+
+
+def _socket_sidecar(path, socket_path):
+    return SocketSidecar(path, socket_path, *_sidecar_callbacks(),
+                         grace=float(option("reattach_seconds", 60)))
+
+
+def _survives_reload():
+    """Terminals outlive a plugin reload when the sidecar serves a Unix
+    socket (not on Windows, where Sublime's Python has no AF_UNIX)."""
+    try:
+        seconds = float(option("reattach_seconds", 60))
+    except (TypeError, ValueError):
+        seconds = 0
+    return os.name != "nt" and seconds > 0
+
+
+def _new_socket_path():
+    """A fresh socket path for a new sidecar. Unix socket paths are limited
+    to about 104 bytes, so fall back to the temp folder if the cache is deep."""
+    name = "termdockd-%d-%s.sock" % (os.getpid(), os.urandom(3).hex())
+    folder = os.path.join(sublime.cache_path(), "TermDock")
+    if len(os.path.join(folder, name)) > 100:
+        # a private (0700), unpredictable folder: a shared temp folder must
+        # not let another user plant the socket first
+        folder = tempfile.mkdtemp(prefix="termdock-")
+    return os.path.join(folder, name)
+
+
 def _sidecar_gone():
     for session in list(_sessions.values()):
         session.dock.remove(session)
 
 
+def _check_protocol(event):
+    """The sidecar's hello: refuse one that speaks another protocol version
+    (a stale build, or one left running from before an upgrade)."""
+    global _sidecar
+    got = event.get("protocol")
+    if got == PROTOCOL:
+        return
+    proc, _sidecar = _sidecar, None
+    for session in list(_sessions.values()):
+        session.dock.remove(session)
+    if proc is not None:
+        proc.stop()
+    sublime.error_message(
+        "TermDock: the termdockd sidecar (version %s) speaks protocol %s, but this "
+        "plugin needs protocol %s.\n\nFrom a git checkout run `make build` in the "
+        "TermDock package folder; otherwise reinstall TermDock."
+        % (event.get("version", "?"), got if got is not None else "1", PROTOCOL))
+
+
 def _dispatch(event):
     session = _sessions.get(event.get("id"))
     kind = event.get("ev")
+    if kind == "hello":
+        _check_protocol(event)
+        return
+    if kind == "sessions":
+        _reconcile(event.get("sessions") or [])
+        return
     if kind == "error":
         print("TermDock:", event.get("msg"))
         sublime.status_message("TermDock: %s" % event.get("msg"))
@@ -184,6 +248,11 @@ def _dispatch(event):
         return
     dock = session.dock
     if kind == "frame":
+        if session.forget_after_frame:
+            # the final screen of a program that ended while TermDock was
+            # reloading: show it, then let the sidecar forget the session
+            session.forget_after_frame = False
+            _sessions.pop(session.id, None)
         delta = session.screen.apply(event)
         if dock.active is session:
             dock.paint(delta)
@@ -195,6 +264,7 @@ def _dispatch(event):
     elif kind == "title":
         session.title = event.get("title") or ""
         dock.draw_tabs()
+        dock.save()
     elif kind == "cwd":
         session.cwd = links.cwd_path(event.get("cwd")) or session.cwd
         if event.get("asked") and session.pending_link:
@@ -210,21 +280,117 @@ def _dispatch(event):
             _attend(session, event.get("title") or "", event.get("body") or "",
                     desktop=mode == "desktop")
     elif kind == "exit":
-        code = event.get("code", 0)
-        if code:
-            sublime.status_message("TermDock: %s exited with code %s" % (session.label(), code))
-        keep = option("close_on_exit", "always")
-        if not session.closing and (keep == "never" or (keep == "success" and code)):
-            # keep the tab so the last output can still be read
-            _sessions.pop(session.id, None)
-            session.exited = True
-            dock.draw_tabs()
-            if dock.active is session:
-                dock.place_cursor()
-        else:
-            dock.remove(session)
+        _session_exited(session, event.get("code", 0))
     elif kind == "dump":
         dock.show_dump(session, event.get("text", ""))
+
+
+def _session_exited(session, code, keep_events=False):
+    """A session's program ended: keep its tab (so the output can be read)
+    or close it, as close_on_exit says. Builds always keep theirs."""
+    dock = session.dock
+    session.exit_code = code
+    if session.exec_info is not None and not session.closing:
+        session.exited = True
+        if not keep_events:
+            _sessions.pop(session.id, None)
+        message = ("%s finished" % session.base_label() if code == 0
+                   else "%s failed with exit code %s" % (session.base_label(), code))
+        sublime.status_message("TermDock: " + message)
+        if not dock.looking_at(session):
+            session.attention = message
+        dock.draw_tabs()
+        dock.update_live_hint()
+        if dock.active is session:
+            dock.place_cursor()
+        dock.save()
+        return
+    if code:
+        sublime.status_message("TermDock: %s exited with code %s" % (session.label(), code))
+    keep = option("close_on_exit", "always")
+    if not session.closing and (keep == "never" or (keep == "success" and code)):
+        if not keep_events:
+            _sessions.pop(session.id, None)
+        session.exited = True
+        dock.draw_tabs()
+        if dock.active is session:
+            dock.place_cursor()
+        dock.save()
+    else:
+        dock.remove(session)
+
+
+# --------------------------------------------------------------------------
+# surviving a plugin reload
+# --------------------------------------------------------------------------
+
+def _restore():
+    """After a plugin reload, reconnect to the sidecar that kept the
+    terminals running and rebuild each window's tabs. After a Sublime restart
+    (another plugin host) the old sidecar's programs are shut down instead."""
+    global _sidecar, _ids
+    saved = []
+    for window in sublime.windows():
+        state = window.settings().get(STATE_KEY)
+        if isinstance(state, dict) and state.get("tabs"):
+            saved.append((window, state))
+        window.settings().erase(STATE_KEY)
+    if not saved:
+        return
+    ours = [(w, st) for w, st in saved if st.get("pid") == os.getpid() and st.get("sock")]
+    stale = set(st.get("sock") for _, st in saved if st.get("sock")) - set(st["sock"] for _, st in ours)
+    for socket_path in stale:
+        _shutdown_sidecar_at(socket_path)
+    if not ours:
+        return
+    path = _sidecar_path()
+    proc = _socket_sidecar(path, ours[0][1]["sock"]) if path else None
+    if proc is None or not _survives_reload() or not proc.connect():
+        if proc is not None:
+            _shutdown_sidecar_at(ours[0][1]["sock"])
+        return
+    _sidecar = proc
+    highest = 0
+    for window, state in ours:
+        for tab in dock_for(window).adopt(state):
+            match = re.match(r"s(\d+)$", tab.id)
+            highest = max(highest, int(match.group(1)) if match else 0)
+    _ids = itertools.count(highest + 1)
+    proc.send(op="list")
+
+
+def _shutdown_sidecar_at(socket_path):
+    """Stop a sidecar this plugin host no longer owns."""
+    proc = SocketSidecar(None, socket_path, lambda event: None)
+    if proc.connect():
+        proc.stop()
+
+
+def _reconcile(listed):
+    """The sidecar's sessions after a reconnect: refresh the screens of the
+    tabs that were restored, drop tabs whose program is gone, and stop
+    programs no tab claims."""
+    alive = {item.get("id"): item for item in listed}
+    pending = [s for s in _sessions.values() if s.reattaching]
+    for session in pending:
+        session.reattaching = False
+        item = alive.pop(session.id, None)
+        if item is None:
+            session.dock.remove(session)
+            continue
+        session.send("refresh")
+        if item.get("exited"):
+            session.send("kill")   # forgets the ended session
+            session.forget_after_frame = True
+            _session_exited(session, item.get("code", 0), keep_events=True)
+    for sid in alive:
+        if _sidecar is not None:
+            _sidecar.send(op="kill", id=sid)
+    for dock in set(s.dock for s in pending):
+        dock.size = (0, 0)   # force a resize to the panel as it is now
+        dock.check_size()
+        dock.draw_tabs()
+        dock.save()
 
 
 def _attend(session, title, body, desktop):
@@ -434,8 +600,8 @@ def _start_dir(window):
 # --------------------------------------------------------------------------
 
 class Session(object):
-    def __init__(self, dock, profile):
-        self.id = "s%d" % next(_ids)
+    def __init__(self, dock, profile, sid=None):
+        self.id = sid or "s%d" % next(_ids)
         self.dock = dock
         self.profile = profile
         self.name = None       # user-chosen tab name
@@ -448,16 +614,35 @@ class Session(object):
         self.closing = False   # the user asked to close it
         self.start_dir = ""
         self.pending_link = None  # (path, line, col) waiting for the cwd reply
+        self.tag = None        # name other plugins and builds address the tab by
+        self.exec_info = None  # for builds: {"file_regex", "line_regex", "base_dir"}
+        self.exit_code = None
+        self.reattaching = False        # restored after a reload, not yet confirmed
+        self.forget_after_frame = False
         self.screen = Screen(max_history=max(100, int(option("scrollback_lines", 10000))))
 
-    def label(self):
+    def base_label(self):
         if self.name:
-            text = self.name
-        elif option("tab_title", "profile") == "title" and self.title:
-            text = self.title
-        else:
-            text = self.profile["name"]
-        return text + " (exited)" if self.exited else text
+            return self.name
+        if option("tab_title", "profile") == "title" and self.title:
+            return self.title
+        return self.profile["name"]
+
+    def label(self):
+        text = self.base_label()
+        if not self.exited:
+            return text
+        if self.exec_info is not None:
+            return text + (" \u2713" if self.exit_code == 0 else " \u2717 %s" % self.exit_code)
+        return text + " (exited)"
+
+    def state(self):
+        """What a plugin reload needs to rebuild this tab."""
+        return {
+            "id": self.id, "profile": self.profile, "name": self.name, "title": self.title,
+            "cwd": self.cwd, "start_dir": self.start_dir, "tag": self.tag,
+            "exec": self.exec_info, "exited": self.exited, "code": self.exit_code,
+        }
 
     def send(self, op, **args):
         proc = _sidecar
@@ -733,31 +918,88 @@ class Dock(object):
 
     # -- sessions -----------------------------------------------------------
 
-    def open(self, profile):
+    def open(self, profile, cwd=None, env=None, name=None, tag=None, focus=True,
+             replace=None, exec_info=None):
+        """Start profile's command in a new tab (in place of replace, if
+        given). cwd and env add to or override the profile's."""
         proc = sidecar()
         if proc is None:
             return None
-        self.show()
+        self.show(focus=focus)
         self.size = self.measure()
         session = Session(self, profile)
+        session.name, session.tag, session.exec_info = name, tag, exec_info
         variables = self.window.extract_variables()
-        cwd = profile.get("cwd")
-        cwd = sublime.expand_variables(cwd, variables) if cwd else _start_dir(self.window)
-        env = dict(option("env", {}, self.window) or {})
-        env.update(profile.get("env") or {})
-        env = {k: sublime.expand_variables(str(v), variables) for k, v in env.items()}
-        session.start_dir = session.cwd = os.path.expanduser(cwd)
+        if not cwd:
+            cwd = profile.get("cwd")
+            cwd = sublime.expand_variables(cwd, variables) if cwd else _start_dir(self.window)
+        merged = dict(option("env", {}, self.window) or {})
+        merged.update(profile.get("env") or {})
+        merged = {k: sublime.expand_variables(str(v), variables) for k, v in merged.items()}
+        merged.update(env or {})
+        cwd = os.path.expanduser(cwd)
+        session.start_dir = session.cwd = cwd
         _sessions[session.id] = session
-        self.sessions.append(session)
+        if replace is not None and replace in self.sessions:
+            self.sessions.insert(self.sessions.index(replace), session)
+            replace.closing = True
+            replace.send("kill")
+            _sessions.pop(replace.id, None)
+            self.sessions.remove(replace)
+        else:
+            self.sessions.append(session)
         proc.send(
             op="spawn", id=session.id,
             cmd=[os.path.expanduser(profile["cmd"][0])] + list(profile["cmd"][1:]),
-            env=env, cwd=os.path.expanduser(cwd),
+            env=merged, cwd=cwd,
             cols=self.size[0], rows=self.size[1],
             scrollback=int(option("scrollback_lines", 10000)),
         )
         self.activate(session)
         return session
+
+    def find(self, tag):
+        """The tab with this tag, preferring one whose program still runs."""
+        tagged = [s for s in self.sessions if tag and s.tag == tag]
+        return next((s for s in tagged if not s.exited), tagged[0] if tagged else None)
+
+    def save(self):
+        """Remember this window's tabs (in a window setting, which outlives a
+        plugin reload) so they can be reattached after one."""
+        settings = self.window.settings()
+        if not isinstance(_sidecar, SocketSidecar) or not self.sessions:
+            settings.erase(STATE_KEY)
+            return
+        settings.set(STATE_KEY, {
+            "pid": os.getpid(),
+            "sock": _sidecar.socket_path,
+            "active": self.active.id if self.active else None,
+            "tabs": [session.state() for session in self.sessions],
+        })
+
+    def adopt(self, state):
+        """Rebuild tabs saved by save() before a reload. Their screens are
+        filled in once the sidecar confirms the sessions (see _reconcile)."""
+        adopted = []
+        for tab in state.get("tabs") or []:
+            if not isinstance(tab, dict) or not tab.get("id") or not tab.get("profile"):
+                continue
+            if tab.get("exited"):
+                continue   # ended before the reload: the sidecar has nothing left to show
+            session = Session(self, tab["profile"], sid=tab["id"])
+            session.name, session.title = tab.get("name"), tab.get("title") or ""
+            session.cwd, session.start_dir = tab.get("cwd") or "", tab.get("start_dir") or ""
+            session.tag, session.exec_info = tab.get("tag"), tab.get("exec")
+            session.reattaching = True
+            _sessions[session.id] = session
+            self.sessions.append(session)
+            adopted.append(session)
+        if self.sessions:
+            active = next((s for s in self.sessions if s.id == state.get("active")), self.sessions[0])
+            self.activate(active)
+            if self.visible():
+                self._start_polling()
+        return adopted
 
     def activate(self, session):
         self.active = session
@@ -765,8 +1007,23 @@ class Dock(object):
         session.attention = None
         self._send_focus()
         self.apply_theme()
+        self._use_result_regex(session)
         self.draw_tabs()
         self.paint(None)
+        self.save()
+
+    def _use_result_regex(self, session):
+        """A build's file_regex / line_regex go on the panel while its tab
+        is shown, so Sublime's next/previous result (F4) can jump to errors."""
+        prefs = self.view.settings()
+        info = session.exec_info or {}
+        for key, value in (("result_file_regex", info.get("file_regex")),
+                           ("result_line_regex", info.get("line_regex")),
+                           ("result_base_dir", info.get("base_dir"))):
+            if value:
+                prefs.set(key, value)
+            else:
+                prefs.erase(key)
 
     def cycle(self, step):
         if len(self.sessions) > 1 and self.active in self.sessions:
@@ -789,6 +1046,7 @@ class Dock(object):
             self.activate(self.sessions[min(index, len(self.sessions) - 1)])
         else:
             self.draw_tabs()
+        self.save()
 
     def close(self, session, confirm=True):
         if confirm and not session.exited and option("confirm_close", False):
@@ -1309,10 +1567,124 @@ class TermdockNewCommand(sublime_plugin.WindowCommand):
 
 
 class TermdockCloseCommand(sublime_plugin.WindowCommand):
-    def run(self):
+    """Close the active terminal, or the one with this tag."""
+
+    def run(self, tag=None, confirm=True):
         dock = dock_for(self.window, create=False)
-        if dock and dock.active:
-            dock.close(dock.active)
+        session = (dock.find(tag) if tag else dock.active) if dock else None
+        if session:
+            dock.close(session, confirm=confirm and not tag)
+
+
+def _shell_argv(command):
+    """argv that runs a shell command line, as Sublime's own exec does."""
+    if sublime.platform() == "windows":
+        return [os.environ.get("COMSPEC") or "cmd.exe", "/d", "/c", command]
+    bash = shutil.which("bash")
+    if not bash:
+        return ["/bin/sh", "-c", command]
+    return [bash, "-l", "-c", command] if sublime.platform() == "osx" else [bash, "-c", command]
+
+
+def _command_argv(cmd=None, shell_cmd=None):
+    if shell_cmd:
+        return _shell_argv(shell_cmd)
+    if isinstance(cmd, str) and cmd.strip():
+        return _shell_argv(cmd)
+    if isinstance(cmd, (list, tuple)) and cmd:
+        return [str(part) for part in cmd]
+    return None
+
+
+class TermdockOpenCommand(sublime_plugin.WindowCommand):
+    """Open a terminal tab: a profile's shell, or any command. For other
+    plugins and key bindings; see docs/api.md.
+
+    With a tag and reuse (the default), a tab with that tag whose program
+    still runs is shown instead of opening another."""
+
+    def run(self, cmd=None, shell_cmd=None, profile=None, cwd=None, env=None,
+            title=None, tag=None, reuse=True, focus=True):
+        dock = dock_for(self.window)
+        existing = dock.find(tag) if tag else None
+        if existing is not None and reuse and not existing.exited:
+            dock.show(focus=focus)
+            dock.activate(existing)
+            return
+        argv = _command_argv(cmd, shell_cmd)
+        if argv:
+            chosen = {"name": title or os.path.basename(argv[0]), "cmd": argv}
+        else:
+            profiles = available_profiles()
+            if profile:
+                chosen = next((p for p in profiles if p["name"] == profile), None)
+                if chosen is None:
+                    sublime.error_message("TermDock: no usable profile named %r." % profile)
+                    return
+            else:
+                chosen = default_profile(profiles, self.window)
+                if chosen is None:
+                    sublime.error_message("TermDock: none of the configured profiles are installed.")
+                    return
+        dock.open(chosen, cwd=cwd, env=env, name=title if not argv else None, tag=tag,
+                  focus=focus, replace=existing if existing is not None and existing.exited else None)
+
+
+class TermdockSendCommand(sublime_plugin.WindowCommand):
+    """Send text to the active terminal, or the one with this tag. paste
+    (the default) sends it as a paste, bracketed when the program asks;
+    enter presses Enter afterwards."""
+
+    def run(self, text="", tag=None, enter=False, paste=True, show=False):
+        dock = dock_for(self.window, create=False)
+        session = (dock.find(tag) if tag else dock.active) if dock else None
+        if session is None or session.exited:
+            sublime.status_message("TermDock: no terminal%s to send to" % (" tagged %r" % tag if tag else ""))
+            return
+        if text:
+            session.send("paste" if paste else "text", text=text)
+        if enter:
+            session.send("key", key="enter")
+        if show:
+            dock.show(focus=False)
+            dock.activate(session)
+
+
+class TermdockExecCommand(sublime_plugin.WindowCommand):
+    """A build system target: runs the build in a terminal tab.
+
+        "target": "termdock_exec", "cancel": {"kill": true}
+
+    Takes the arguments of Sublime's exec (cmd, shell_cmd, working_dir, env,
+    path, file_regex, line_regex) plus tab (the tab's name, default "Build"),
+    reuse (run again in the same tab, default true) and focus."""
+
+    def run(self, cmd=None, shell_cmd=None, working_dir="", env=None, path=None,
+            file_regex="", line_regex="", kill=False, tab="Build", reuse=True,
+            focus=False, update_phantoms_only=False, update_annotations_only=False, **_ignored):
+        if update_phantoms_only or update_annotations_only:
+            return
+        dock = dock_for(self.window)
+        tag = "termdock-exec:%s" % tab
+        existing = dock.find(tag)
+        if kill:
+            if existing is not None and not existing.exited:
+                existing.send("kill")
+                sublime.status_message("TermDock: %s cancelled" % tab)
+            return
+        argv = _command_argv(cmd, shell_cmd)
+        if not argv:
+            sublime.error_message("TermDock: the build has no cmd or shell_cmd.")
+            return
+        extra = {}
+        for key, value in (env or {}).items():
+            extra[key] = os.path.expandvars(str(value))
+        if path:
+            extra["PATH"] = os.path.expandvars(path)
+        cwd = working_dir or _start_dir(self.window)
+        info = {"file_regex": file_regex, "line_regex": line_regex, "base_dir": cwd}
+        dock.open({"name": tab, "cmd": argv}, cwd=cwd, env=extra, tag=tag, focus=focus,
+                  replace=existing if reuse else None, exec_info=info)
 
 
 class TermdockCycleCommand(sublime_plugin.WindowCommand):
@@ -1332,6 +1704,7 @@ class TermdockRenameCommand(sublime_plugin.WindowCommand):
         def done(name):
             session.name = name.strip() or None
             dock.draw_tabs()
+            dock.save()
             dock.focus()
 
         self.window.show_input_panel("Tab name:", session.label(), done, None, None)
@@ -1692,16 +2065,28 @@ def plugin_loaded():
     settings().add_on_change("termdock", _on_settings_change)
     # Follow the editor: re-derive the "auto" palette when the scheme changes.
     sublime.load_settings(PREFS_FILE).add_on_change("termdock", _on_settings_change)
+    try:
+        _restore()
+    except Exception as exc:   # never let a failed reattach break loading
+        print("TermDock: could not reattach terminals:", exc)
 
 
 def plugin_unloaded():
     global _sidecar
     settings().clear_on_change("termdock")
     sublime.load_settings(PREFS_FILE).clear_on_change("termdock")
-    for dock in list(_docks.values()):
-        dock.close_all()
+    if isinstance(_sidecar, SocketSidecar) and _survives_reload():
+        # A reload (or an upgrade): leave the programs running in the sidecar
+        # and remember the tabs, so plugin_loaded can pick them up again.
+        for dock in list(_docks.values()):
+            dock.save()
+        _sidecar.detach()
+    else:
+        for dock in list(_docks.values()):
+            dock.close_all()
+        if _sidecar is not None:
+            _sidecar.stop()
+    _sidecar = None
     _docks.clear()
+    _sessions.clear()
     _panel_focus.clear()
-    if _sidecar is not None:
-        _sidecar.stop()
-        _sidecar = None

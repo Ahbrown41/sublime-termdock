@@ -212,12 +212,20 @@ class View(object):
         pass
 
 
+_windows = []   # what sublime.windows() returns
+
+
 class Window(object):
     def __init__(self):
         self.panel = None
         self._active_panel = None
         self.commands = None
         self.focused = None
+        self._settings = Settings()
+        _windows[:] = [self]
+
+    def settings(self):
+        return self._settings
 
     def id(self):
         return 1
@@ -291,6 +299,8 @@ def _install_fake_sublime():
     sublime.platform = lambda: "linux"
     sublime.arch = lambda: "x64"
     sublime.packages_path = lambda: _tmp
+    sublime.cache_path = lambda: os.path.join(_tmp, "cache")
+    sublime.windows = lambda: list(_windows)
     sublime.set_timeout = lambda fn, delay=0: _timeouts.put(fn)
     sublime.status_message = lambda msg: None
     sublime.error_message = lambda msg: (_ for _ in ()).throw(AssertionError(msg))
@@ -325,6 +335,8 @@ def _install_fake_sublime():
         "theme_overrides": {"ansi": {"1": "#ff0000"}},
         "passthrough_keys": ["ctrl+p"],
         "copy_on_select": True,
+        # the sidecar serves a socket (the default); keep test leftovers brief
+        "reattach_seconds": 5,
     })
     sublime.conf = conf
     sublime.load_settings = lambda name: conf
@@ -359,6 +371,8 @@ class PluginSmokeTest(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        if cls.td._sidecar is not None:
+            cls.td._sidecar.stop()
         cls.td.plugin_unloaded()
 
     def setUp(self):
@@ -1175,13 +1189,187 @@ class PluginSmokeTest(unittest.TestCase):
         dock = td.dock_for(window)
         self.pump(lambda: dock.sessions and "$" in window.panel.text, "new dock")
         old = td._sidecar
-        old.proc.kill()
+        if isinstance(old, td.SocketSidecar):
+            self.pump(lambda: old.pid, "sidecar hello")
+            os.kill(old.pid, 9)
+        else:
+            old.proc.kill()
         self.pump(lambda: not dock.sessions, "tabs closed with the sidecar")
         window.run_command("termdock_new", {"profile": "sh"})
         self.assertIsNot(td._sidecar, old)
         self.pump(lambda: "$" in window.panel.text, "prompt from a new sidecar")
         window.run_command("termdock_close")
         self.pump(lambda: not dock.sessions, "last close")
+
+    # -- builds, the plugin API and surviving a reload ----------------------
+
+    def _new_window(self):
+        window = self.window = Window()
+        window.commands = self.td
+        return window
+
+    def _pid_gone(self, pid):
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                return True
+            time.sleep(0.02)
+        return False
+
+    def test_exec_runs_a_build_in_a_tab(self):
+        td = self.td
+        window = self._new_window()
+        window.run_command("termdock_new", {"profile": "sh"})
+        dock, view = td.dock_for(window), window.panel
+        shell = dock.active
+        self.pump(lambda: "$" in view.text, "prompt")
+
+        regex = r"^(..[^:]*):([0-9]+):?([0-9]+)?:? (.*)$"
+        window.run_command("termdock_exec", {
+            "shell_cmd": "echo \"src/a.go:3:1: boom $GREETING\"; exit 2",
+            "env": {"GREETING": "hi"}, "file_regex": regex, "working_dir": _tmp,
+        })
+        build = dock.active
+        self.assertIsNot(build, shell)
+        self.assertEqual(build.tag, "termdock-exec:Build")
+        # builds do not take keyboard focus from the editor
+        self.pump(lambda: build.exited, "build finished")
+        self.assertIn("src/a.go:3:1: boom hi", view.text)
+        self.assertEqual(build.exit_code, 2)
+        self.assertEqual(build.label(), "Build \u2717 2")
+        self.assertEqual(view.settings().get("result_file_regex"), regex)
+        self.assertEqual(view.settings().get("result_base_dir"), _tmp)
+
+        # running it again reuses the tab, in the same place
+        window.run_command("termdock_exec", {"cmd": ["sh", "-c", "echo second-run"]})
+        again = dock.active
+        self.assertIsNot(again, build)
+        self.assertEqual(dock.sessions, [shell, again])
+        self.pump(lambda: again.exited, "second build")
+        self.assertEqual(again.label(), "Build \u2713")
+        self.assertIn("second-run", view.text)
+        # no regex this time: the panel's is cleared
+        self.assertIsNone(view.settings().get("result_file_regex"))
+
+        # Build: Cancel calls the target with kill
+        window.run_command("termdock_exec", {"shell_cmd": "echo started; sleep 30"})
+        running = dock.active
+        self.pump(lambda: "started" in view.text, "build started")
+        window.run_command("termdock_exec", {"kill": True})
+        self.pump(lambda: running.exited, "cancelled build")
+        self.assertNotEqual(running.exit_code, 0)
+
+        # switching to the shell takes the build's regex off the panel
+        window.run_command("termdock_exec", {"shell_cmd": "true", "file_regex": regex})
+        self.pump(lambda: dock.active.exited, "build with regex")
+        dock.activate(shell)
+        self.assertIsNone(view.settings().get("result_file_regex"))
+        # update_phantoms_only calls (Sublime re-showing errors) start nothing
+        window.run_command("termdock_exec", {"update_phantoms_only": True})
+        self.assertEqual(len(dock.sessions), 2)
+        dock.close_all()
+
+    def test_open_and_send_api(self):
+        td = self.td
+        window = self._new_window()
+        window.run_command("termdock_open", {
+            "cmd": ["sh"], "env": {"PS1": "> "}, "tag": "repl", "title": "REPL",
+            "focus": False})
+        dock, view = td.dock_for(window), window.panel
+        repl = dock.find("repl")
+        self.assertEqual(repl.label(), "REPL")
+        self.pump(lambda: ">" in view.text, "repl prompt")
+        window.run_command("termdock_send", {"tag": "repl", "text": "echo via-$((40+2))", "enter": True})
+        self.pump(lambda: "\nvia-42" in view.text, "sent text")
+
+        # the same tag shows the running tab instead of opening another
+        window.run_command("termdock_open", {"profile": "sh", "title": "Mine"})
+        mine = dock.active
+        self.assertEqual(mine.label(), "Mine")
+        window.run_command("termdock_open", {"cmd": ["sh"], "tag": "repl"})
+        self.assertIs(dock.active, repl)
+        self.assertEqual(len(dock.sessions), 2)
+
+        # sending to an unknown tag does nothing
+        window.run_command("termdock_send", {"tag": "nope", "text": "x"})
+        window.run_command("termdock_close", {"tag": "repl"})
+        self.pump(lambda: repl not in dock.sessions, "tagged tab closed")
+        dock.close_all()
+
+    def test_reload_keeps_terminals_running(self):
+        td = self.td
+        window = self._new_window()
+        window.run_command("termdock_new", {"profile": "sh"})
+        dock, view = td.dock_for(window), window.panel
+        first = dock.active
+        self.pump(lambda: "$" in view.text, "prompt")
+        self.type_line(view, "echo before-reload")
+        self.pump(lambda: "\nbefore-reload" in view.text, "output")
+        first.name = "kept name"
+        # a build that ends while the plugin is away
+        window.run_command("termdock_exec", {"shell_cmd": "sleep 0.4; echo build-done; exit 3"})
+        build = dock.active
+        dock.activate(first)
+        first_id, build_id = first.id, build.id
+        pid = td._sidecar.pid
+
+        td.plugin_unloaded()                       # Sublime reloads the plugin...
+        state = window.settings().get(td.STATE_KEY)
+        self.assertEqual([t["id"] for t in state["tabs"]], [first_id, build_id])
+        self.assertIsNone(td._sidecar)
+        os.kill(pid, 0)                            # ...the sidecar keeps running
+        time.sleep(0.8)
+        td.plugin_loaded()                         # ...and the new module reattaches
+
+        dock = td.dock_for(window, create=False)
+        self.assertIsNotNone(dock)
+        self.assertEqual([s.id for s in dock.sessions], [first_id, build_id])
+        first, build = dock.sessions
+        self.assertIs(dock.active, first)
+        self.assertEqual(first.label(), "kept name")
+        self.pump(lambda: "\nbefore-reload" in view.text, "screen after reattach")
+        self.type_line(view, "echo after-reload")
+        self.pump(lambda: "\nafter-reload" in view.text, "the shell still works")
+        # the build that ended meanwhile keeps its tab and its exit code
+        self.pump(lambda: build.exited, "build seen as ended")
+        self.assertEqual(build.label(), "Build \u2717 3")
+        dock.activate(build)
+        self.pump(lambda: "build-done" in view.text, "the ended build's output")
+        # new tabs do not reuse restored ids
+        window.run_command("termdock_new", {"profile": "sh"})
+        self.assertNotIn(dock.active.id, (first_id, build_id))
+        dock.close_all()
+
+    def test_restart_stops_the_old_sidecar(self):
+        td = self.td
+        window = self._new_window()
+        window.run_command("termdock_new", {"profile": "sh"})
+        dock, view = td.dock_for(window), window.panel
+        self.pump(lambda: "$" in view.text, "prompt")
+        pid = td._sidecar.pid
+        td.plugin_unloaded()
+        # a different plugin host (Sublime was restarted) finds the old state
+        state = dict(window.settings().get(td.STATE_KEY), pid=-1)
+        window.settings().set(td.STATE_KEY, state)
+        td.plugin_loaded()
+        self.assertIsNone(td.dock_for(window, create=False))
+        self.assertIsNone(window.settings().get(td.STATE_KEY))
+        self.assertTrue(self._pid_gone(pid), "old sidecar still running")
+
+    def test_old_sidecar_protocol_is_refused(self):
+        td = self.td
+        window = self._new_window()
+        window.run_command("termdock_new", {"profile": "sh"})
+        dock = td.dock_for(window)
+        self.pump(lambda: td._sidecar.pid, "hello")
+        with self.assertRaises(AssertionError) as caught:   # the fake error_message raises
+            td._dispatch({"ev": "hello", "version": "0.0.1"})
+        self.assertIn("protocol 1", str(caught.exception))
+        self.assertIn("make build", str(caught.exception))
+        self.assertIsNone(td._sidecar)
+        self.assertEqual(dock.sessions, [])
 
 
 if __name__ == "__main__":

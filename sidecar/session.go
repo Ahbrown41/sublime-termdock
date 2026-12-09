@@ -36,7 +36,12 @@ type session struct {
 	out  *emitter
 	pty  pty.Pty
 	cmd  *pty.Cmd
-	done func()
+	done func(code int)
+
+	// Set (under the server's lock) when the program ended while no plugin
+	// was attached: the session is kept so a reconnecting plugin can see it.
+	exited   bool
+	exitCode int
 
 	mu   sync.Mutex // guards em, cols, rows, sent, histTotal, histEpoch
 	em   *vt.Emulator
@@ -62,7 +67,7 @@ type session struct {
 	killOnce sync.Once
 }
 
-func newSession(req request, out *emitter, done func()) (*session, error) {
+func newSession(req request, out *emitter, done func(code int)) (*session, error) {
 	cols, rows := req.Cols, req.Rows
 	if cols < 2 {
 		cols = 80
@@ -235,7 +240,7 @@ func (s *session) waitLoop() {
 		c.Close()
 	}
 	s.out.emit(map[string]any{"ev": "exit", "id": s.id, "code": code})
-	s.done()
+	s.done(code)
 }
 
 func (s *session) markDirty() {
