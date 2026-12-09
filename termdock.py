@@ -769,6 +769,12 @@ class Dock(object):
             self.following = True
             self.update_live_hint()
             return
+        if y > home + line * 0.25:
+            # Past the bottom: there is nothing below the live screen, so
+            # never let the tab strip scroll away upwards. Snap back at once.
+            self.still = 0
+            self.follow()
+            return
         if self.following:
             if y < home - line * 0.5:
                 self.following = False     # scrolled up into the history
@@ -907,12 +913,20 @@ class Dock(object):
             # Poll faster while a full-screen program wants the wheel.
             alt = bool(self.active and self.active.screen.alt)
             interval = WHEEL_POLL_MS if alt else POLL_MS
-            state["elapsed"] += interval
-            if state["elapsed"] >= POLL_MS:
-                state["elapsed"] = 0
-                self.check_size()
-            self.note_viewport()
-            sublime.set_timeout(tick, interval)
+            try:
+                state["elapsed"] += interval
+                if state["elapsed"] >= POLL_MS:
+                    state["elapsed"] = 0
+                    self.check_size()
+                self.note_viewport()
+            except Exception:
+                # Keep polling: if this loop died, resizing and snapping
+                # back to the live screen would stop for good.
+                import traceback
+                print("TermDock: error while polling the panel")
+                traceback.print_exc()
+            finally:
+                sublime.set_timeout(tick, interval)
 
         sublime.set_timeout(tick, POLL_MS)
 

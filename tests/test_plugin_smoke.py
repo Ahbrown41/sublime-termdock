@@ -484,6 +484,12 @@ class PluginSmokeTest(unittest.TestCase):
         self.assertEqual(view.viewport_position(), (0.0, 40.0))
         view.run_command("termdock_scroll", {"to": "bottom"})
         self.assertTrue(dock.following)
+        # scrolling down past the live screen snaps straight back: the tab
+        # strip never scrolls away upwards
+        view.set_viewport_position((0, dock.history_lines * 20.0 + 60.0))
+        dock.note_viewport()
+        self.assertEqual(view.viewport_position(), (0.0, dock.history_lines * 20.0))
+        self.assertTrue(dock.following)
         view.set_viewport_position((0, dock.history_lines * 20.0 - 5.0))
         dock.following = False
         dock.note_viewport(); dock.note_viewport(); dock.note_viewport()
