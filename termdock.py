@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 
 import sublime
 import sublime_plugin
@@ -34,6 +35,11 @@ HISTORY_BLOCK = 256
 # While a full-screen program runs, the wheel is polled this often.
 WHEEL_POLL_MS = 30
 CARET_RESTORE_DELAY_MS = 350
+# After a click, leave the caret where the mouse put it this long (seconds),
+# so output arriving before the drag gets going cannot snap it back to the
+# terminal cursor and move the anchor of the selection. (Once the selection
+# is non-empty it is left alone anyway.)
+POINTER_HOLD_S = 1.0
 
 # Extra lines of headroom so the tab strip phantom never forces a scroll.
 SLACK_LINES = 1
@@ -83,10 +89,13 @@ def _sidecar_path():
     exe = ".exe" if goos == "windows" else ""
     names = ("termdockd-%s-%s%s" % (goos, goarch, exe), "termdockd" + exe)
     package_dir = os.path.dirname(os.path.abspath(__file__))
-    for name in names:
-        candidate = os.path.join(package_dir, "bin", name)
-        if os.path.isfile(candidate):
-            return _ensure_executable(candidate)
+    # A development checkout can hold both a stale release build
+    # (termdockd-<os>-<arch>, from "make dist") and a fresh "make build"
+    # (termdockd): run whichever is newest, so new sidecar features show up.
+    found = [os.path.join(package_dir, "bin", name) for name in names]
+    found = [path for path in found if os.path.isfile(path)]
+    if found:
+        return _ensure_executable(max(found, key=os.path.getmtime))
     if package_dir.endswith(".sublime-package"):
         extracted = _extract_from_package(package_dir, names)
         if extracted:
@@ -475,6 +484,7 @@ class Dock(object):
         self.focused = False       # the dock view has keyboard focus
         self.restoring = False
         self.restore_token = 0
+        self.pointer_until = 0.0   # time until which the mouse owns the caret
         self.view = self._make_view()
         # The panel outlives a plugin reload and a new PhantomSet does not know
         # the old one's phantoms, so drop them or the strip would be drawn twice.
@@ -1038,10 +1048,12 @@ class Dock(object):
                 self.image_html[html_key] = _picture_html(picture, width, height)
             items.append(sublime.Phantom(
                 sublime.Region(point, point), self.image_html[html_key], sublime.LAYOUT_BELOW))
+        # Always reconcile: rewriting a line or a full redraw can erase a
+        # phantom, and PhantomSet.update puts back any that went missing.
+        self.image_phantoms.update(items)
         key = tuple(key)
         if key != self.image_key:
             self.image_key = key
-            self.image_phantoms.update(items)
             live = set((k[1], k[2], k[3]) for k in key)
             for stale in [k for k in self.image_html if k not in live]:
                 del self.image_html[stale]
@@ -1118,7 +1130,7 @@ class Dock(object):
         """Put Sublime's caret on the terminal cursor, unless the user has a
         selection going (so copy still works)."""
         selection = self.view.sel()
-        if not force and any(not region.empty() for region in selection):
+        if not force and (self.pointer_busy() or any(not region.empty() for region in selection)):
             return
         point = self.cursor_point()
         if len(selection) == 1 and selection[0] == sublime.Region(point, point):
@@ -1126,6 +1138,13 @@ class Dock(object):
         selection.clear()
         if point is not None:
             selection.add(sublime.Region(point, point))
+
+    def pointer_busy(self):
+        return time.time() < self.pointer_until
+
+    def pointer_down(self):
+        """A mouse press in the panel: it may be the start of a drag."""
+        self.pointer_until = time.time() + POINTER_HOLD_S
 
     def restore_caret(self):
         """A click or an edit moved the caret off the terminal cursor: put it
@@ -1141,7 +1160,12 @@ class Dock(object):
             return
 
     def _restore_later(self, token):
-        if token == self.restore_token and not self.restoring and self.visible():
+        if token != self.restore_token:
+            return
+        if self.pointer_busy():
+            sublime.set_timeout(lambda: self._restore_later(token), CARET_RESTORE_DELAY_MS)
+            return
+        if not self.restoring and self.visible():
             self.restoring = True
             try:
                 self.place_cursor()
@@ -1624,7 +1648,11 @@ class TermdockListener(sublime_plugin.EventListener):
             return None
         dock = dock_for(view.window(), create=False)
         if dock is not None:
-            dock.focus()
+            dock.pointer_down()
+            # Only take focus when the terminal does not have it: calling
+            # focus_view on every press can disturb the drag that selects text.
+            if not dock.focused:
+                dock.focus()
         # A plain click is reported to a program that asked for the mouse (vim,
         # htop, tmux) but still reaches Sublime, so dragging selects text to copy.
         if not args.get("extend"):

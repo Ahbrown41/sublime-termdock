@@ -55,6 +55,7 @@ type session struct {
 	// their ids.
 	images    []pendingImage
 	nextImage int
+	multipart *multipartImage // an image arriving in pieces
 
 	dirty    chan struct{}
 	closed   chan struct{}
@@ -139,7 +140,7 @@ func newSession(req request, out *emitter, done func()) (*session, error) {
 	}
 
 	s.em.RegisterOscHandler(1337, func(data []byte) bool {
-		if img, ok := parseImage(data); ok {
+		if img, ok := imageCommand(&s.multipart, data); ok {
 			s.nextImage++
 			sb := s.em.Scrollback()
 			line := int(sb.Total()-s.histTotal) + s.em.CursorPosition().Y

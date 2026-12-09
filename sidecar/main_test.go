@@ -450,6 +450,27 @@ func TestParseImage(t *testing.T) {
 	}
 }
 
+func TestMultipartImage(t *testing.T) {
+	var m *multipartImage
+	half := len(tinyPNG) / 2
+	for _, part := range []string{
+		"1337;MultipartFile=inline=1;size=70",
+		"1337;FilePart=" + tinyPNG[:half],
+		"1337;FilePart=" + tinyPNG[half:],
+	} {
+		if _, ok := imageCommand(&m, []byte(part)); ok {
+			t.Fatalf("%q finished an image early", part)
+		}
+	}
+	img, ok := imageCommand(&m, []byte("1337;FileEnd"))
+	if !ok || img.width != 1 || img.height != 1 {
+		t.Fatalf("FileEnd = %+v, %v", img, ok)
+	}
+	if _, ok := imageCommand(&m, []byte("1337;FileEnd")); ok {
+		t.Fatal("a second FileEnd produced another image")
+	}
+}
+
 func TestInlineImageEvent(t *testing.T) {
 	h := newHarness(t)
 	spawnSh(t, h)

@@ -788,6 +788,19 @@ class PluginSmokeTest(unittest.TestCase):
                 self.assertTrue(dock.focused and dock.active.focused)
                 self.assertEqual((view.sel()[0].a, view.sel()[0].b), (1, 3))
 
+        # Output arriving just after a press must not snap the caret back to
+        # the terminal cursor: that would move the anchor of a drag-select.
+        view.sel().clear()
+        view.sel().add(Region(1, 1))
+        listener.on_text_command(view, "drag_select", {"event": {"x": 1, "y": 20}})
+        self.type_line(view, "echo during-press")
+        self.pump(lambda: "\nduring-press\n" in view.text, "output during press")
+        held = view.sel()[0].a
+        self.assertNotEqual(held, dock.cursor_point())
+        dock.pointer_until = 0
+        dock.place_cursor()
+        self.assertEqual(view.sel()[0].a, dock.cursor_point())
+
         self.type_line(view, "echo focused-input")
         self.pump(lambda: "\nfocused-input\n" in view.text, "input after selection")
         self.assertTrue(all(region.empty() for region in view.sel()))
